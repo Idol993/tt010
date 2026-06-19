@@ -69,12 +69,19 @@ class SchedulerConfig:
     verbose: bool = True
     random_state: int = 42
 
-    # 回滚策略
+    # 回滚策略（全局默认策略 + 分级阈值）
     rollback_strategy: str = RollbackStrategy.ROLLBACK
     rollback_pause_steps: int = 200
     watchlist_distortion_buffer: float = 0.01
+    # 按模块分级：risk > high_risk_threshold 用高风险策略，否则用低风险策略
+    enable_per_module_strategy: bool = False
+    per_module_high_risk_threshold: float = 0.7
+    per_module_high_risk_strategy: str = RollbackStrategy.PAUSE_STEPS
+    per_module_low_risk_strategy: str = RollbackStrategy.WATCHLIST
+    # 审计 & 快照
     enable_audit_log: bool = True
     jsonl_append_path: Optional[str] = None
+    auto_save_diagnostic_snapshots: bool = True
 
 
 @dataclass
@@ -109,6 +116,10 @@ class SchedulerState:
     watchlist: List[str] = field(default_factory=list)
     pause_until_step: int = -1
     _jsonl_append_pos: int = 0
+    # 模块级：累计回滚次数 + 最近一次策略结果
+    module_rollback_counts: Dict[str, int] = field(default_factory=dict)
+    module_last_strategy: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    module_commit_counts: Dict[str, int] = field(default_factory=dict)
 
 
 class TopologyAwareScheduler:
@@ -450,6 +461,13 @@ class TopologyAwareScheduler:
             pause_active=pause_active,
         )
 
+        # 每次拓扑检查后保存诊断快照（如果启用）
+        if self.config.auto_save_diagnostic_snapshots and self.state.audit_log:
+            try:
+                self.state.audit_log.snapshot(step, self.state.last_diagnostic)
+            except Exception:
+                pass
+
         self._audit_log_record(
             "topology_check",
             step=step,
@@ -595,6 +613,9 @@ class TopologyAwareScheduler:
         )
 
         if dry_run:
+            risk_plan = self._build_risk_plan(
+                module_risk_details, risk_level, not should_rollback
+            )
             result = {
                 "action": "dry_run_decoupling",
                 "dry_run": True,
@@ -611,6 +632,7 @@ class TopologyAwareScheduler:
                 "section_crossings": section_crossings,
                 "module_risks": module_risk_details,
                 "overall_risk_level": risk_level,
+                "risk_plan": risk_plan,
             }
 
             if self.config.verbose:
@@ -721,6 +743,25 @@ class TopologyAwareScheduler:
             },
         )
 
+        # 成功写回：更新模块级提交计数和最近策略
+        for m in coupled_modules:
+            self.state.module_commit_counts[m] = (
+                self.state.module_commit_counts.get(m, 0) + 1
+            )
+            self.state.module_last_strategy[m] = {
+                "risk_score": float(module_risk_details.get(m, {}).get("risk_score", 0.0)),
+                "strategy": "write_back",
+                "step": step,
+                "distortion": float(distortion) if distortion is not None else None,
+            }
+
+        # 自动保存快照
+        if self.config.auto_save_diagnostic_snapshots and self.state.audit_log:
+            try:
+                self.state.audit_log.snapshot(step, self.state.last_diagnostic)
+            except Exception:
+                pass
+
         if self.config.verbose:
             print(f"  Decoupling completed in {t_decouple:.2f}s")
             print(f"  Entanglement: {entanglement_before:.4f} -> {entanglement_after:.4f} "
@@ -764,8 +805,13 @@ class TopologyAwareScheduler:
     ) -> Dict[str, Any]:
         """
         根据配置的回滚策略处理保距超标的情况。
+
+        特性：
+        - 默认 ROLLBACK 策略也会显式写入审计日志
+        - 支持按模块分级策略：enable_per_module_strategy=True 时，
+          根据每个模块的 risk_score 分别选用高风险策略或低风险策略
+        - 模块级累计回滚计数与最近策略结果，用于摘要输出
         """
-        strategy = self.config.rollback_strategy
         self.state.total_rollbacks += 1
 
         event = DecouplingEvent(
@@ -785,86 +831,256 @@ class TopologyAwareScheduler:
         self.state.history["entanglement_reduction"].append(0.0)
         self.state.history["rollbacks"].append(1.0)
 
+        use_per_module = (
+            self.config.enable_per_module_strategy
+            and len(coupled_modules) > 1
+        )
+
+        per_module_strategy_results: Dict[str, Dict[str, Any]] = {}
+        global_strategy = self.config.rollback_strategy
+        global_pause_applied = False
+        global_watchlist_applied = False
         action_label = "decoupling_rolled_back"
-        pause_applied = False
-        watchlist_applied = False
 
-        if strategy == RollbackStrategy.PAUSE_STEPS:
-            self.state.pause_until_step = step + self.config.rollback_pause_steps
-            pause_applied = True
-            action_label = "rollback_pause_enforced"
+        if use_per_module:
+            high_threshold = self.config.per_module_high_risk_threshold
+            high_strategy = self.config.per_module_high_risk_strategy
+            low_strategy = self.config.per_module_low_risk_strategy
 
-            self._audit_log_record(
-                "rollback_pause_enforced",
-                step=step,
-                modules=coupled_modules,
-                data={
+            any_pause = False
+            any_watchlist = False
+            modules_by_strategy: Dict[str, List[str]] = defaultdict(list)
+
+            for m in coupled_modules:
+                risk_score = float(module_risk_details.get(m, {}).get("risk_score", 0.0))
+                strategy = high_strategy if risk_score > high_threshold else low_strategy
+                modules_by_strategy[strategy].append(m)
+
+                self.state.module_rollback_counts[m] = (
+                    self.state.module_rollback_counts.get(m, 0) + 1
+                )
+
+                per_module_strategy_results[m] = {
+                    "risk_score": risk_score,
+                    "strategy": strategy,
+                    "step": step,
                     "distortion": float(distortion) if distortion is not None else None,
-                    "max_distortion": float(max_distortion) if max_distortion is not None else None,
-                    "threshold": self.config.max_isometric_distortion,
-                    "pause_duration_steps": self.config.rollback_pause_steps,
-                    "pause_until_step": self.state.pause_until_step,
-                    "section_crossings": {k: int(v) for k, v in section_crossings.items()},
-                },
-            )
+                }
+                self.state.module_last_strategy[m] = per_module_strategy_results[m]
 
-        elif strategy == RollbackStrategy.WATCHLIST:
-            buffer = self.config.watchlist_distortion_buffer
-            threshold = self.config.max_isometric_distortion
-            near_threshold = threshold * (1 + buffer)
+            # 依次按策略处理
+            for strategy, mods in modules_by_strategy.items():
+                if strategy == RollbackStrategy.PAUSE_STEPS:
+                    # 高风险模块触发暂停（只生效一次）
+                    if not any_pause:
+                        self.state.pause_until_step = (
+                            step + self.config.rollback_pause_steps
+                        )
+                        any_pause = True
+                    self._audit_log_record(
+                        "rollback_pause_enforced",
+                        step=step,
+                        modules=mods,
+                        data={
+                            "reason": "per_module_high_risk",
+                            "distortion": float(distortion) if distortion is not None else None,
+                            "threshold": self.config.max_isometric_distortion,
+                            "pause_duration_steps": self.config.rollback_pause_steps,
+                            "pause_until_step": self.state.pause_until_step,
+                            "section_crossings": {
+                                k: int(v) for k, v in section_crossings.items()
+                            },
+                        },
+                    )
+                elif strategy == RollbackStrategy.WATCHLIST:
+                    buffer = self.config.watchlist_distortion_buffer
+                    threshold = self.config.max_isometric_distortion
+                    near_threshold = threshold * (1 + buffer)
+                    # 显式用 WATCHLIST 策略时：无条件加入观察名单
+                    added = []
+                    for m in mods:
+                        if m not in self.state.watchlist:
+                            self.state.watchlist.append(m)
+                            added.append(m)
+                    any_watchlist = bool(added) or len(mods) > 0
+                    near_threshold_flag = max_distortion <= near_threshold
+                    self._audit_log_record(
+                        "watchlist_updated",
+                        step=step,
+                        modules=mods,
+                        data={
+                            "reason": "per_module_low_risk",
+                            "distortion": float(distortion) if distortion is not None else None,
+                            "threshold": threshold,
+                            "near_threshold_buffer": buffer,
+                            "near_threshold_flag": near_threshold_flag,
+                            "watchlist_modules": list(self.state.watchlist),
+                            "added_modules": added,
+                        },
+                    )
+                elif strategy == RollbackStrategy.RECORD_ONLY:
+                    self._audit_log_record(
+                        "record_only_event",
+                        step=step,
+                        modules=mods,
+                        data={
+                            "reason": "per_module_record_only",
+                            "distortion": float(distortion) if distortion is not None else None,
+                            "threshold": self.config.max_isometric_distortion,
+                            "section_crossings": {
+                                k: int(v) for k, v in section_crossings.items()
+                            },
+                        },
+                    )
+                else:  # ROLLBACK (default)
+                    self._audit_log_record(
+                        "decoupling_rolled_back",
+                        step=step,
+                        modules=mods,
+                        data={
+                            "reason": "per_module_rollback",
+                            "distortion": float(distortion) if distortion is not None else None,
+                            "threshold": self.config.max_isometric_distortion,
+                            "section_crossings": {
+                                k: int(v) for k, v in section_crossings.items()
+                            },
+                        },
+                    )
 
-            if max_distortion <= near_threshold:
+            if any_pause:
+                global_pause_applied = True
+                action_label = "rollback_pause_enforced"
+            if any_watchlist:
+                global_watchlist_applied = True
+
+        else:
+            # 全局策略路径
+            strategy = global_strategy
+
+            # 无论什么策略，先把这次回滚计到各模块头上
+            for m in coupled_modules:
+                self.state.module_rollback_counts[m] = (
+                    self.state.module_rollback_counts.get(m, 0) + 1
+                )
+                per_module_strategy_results[m] = {
+                    "risk_score": float(module_risk_details.get(m, {}).get("risk_score", 0.0)),
+                    "strategy": strategy,
+                    "step": step,
+                    "distortion": float(distortion) if distortion is not None else None,
+                }
+                self.state.module_last_strategy[m] = per_module_strategy_results[m]
+
+            if strategy == RollbackStrategy.PAUSE_STEPS:
+                self.state.pause_until_step = step + self.config.rollback_pause_steps
+                global_pause_applied = True
+                action_label = "rollback_pause_enforced"
+
+                self._audit_log_record(
+                    "rollback_pause_enforced",
+                    step=step,
+                    modules=coupled_modules,
+                    data={
+                        "distortion": float(distortion) if distortion is not None else None,
+                        "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                        "threshold": self.config.max_isometric_distortion,
+                        "pause_duration_steps": self.config.rollback_pause_steps,
+                        "pause_until_step": self.state.pause_until_step,
+                        "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                    },
+                )
+
+            elif strategy == RollbackStrategy.WATCHLIST:
+                buffer = self.config.watchlist_distortion_buffer
+                threshold = self.config.max_isometric_distortion
+                near_threshold = threshold * (1 + buffer)
+                # 显式 WATCHLIST 策略：无条件把涉及模块加入观察名单
+                added = []
                 for m in coupled_modules:
                     if m not in self.state.watchlist:
                         self.state.watchlist.append(m)
-                watchlist_applied = True
+                        added.append(m)
+                global_watchlist_applied = bool(coupled_modules)
+                near_threshold_flag = max_distortion <= near_threshold
 
-            self._audit_log_record(
-                "watchlist_updated",
-                step=step,
-                modules=coupled_modules,
-                data={
-                    "distortion": float(distortion) if distortion is not None else None,
-                    "threshold": self.config.max_isometric_distortion,
-                    "near_threshold_buffer": buffer,
-                    "watchlist_modules": list(self.state.watchlist),
-                    "added_modules": list(coupled_modules),
-                },
-            )
+                self._audit_log_record(
+                    "watchlist_updated",
+                    step=step,
+                    modules=coupled_modules,
+                    data={
+                        "distortion": float(distortion) if distortion is not None else None,
+                        "threshold": self.config.max_isometric_distortion,
+                        "near_threshold_buffer": buffer,
+                        "near_threshold_flag": near_threshold_flag,
+                        "watchlist_modules": list(self.state.watchlist),
+                        "added_modules": added,
+                    },
+                )
 
-        elif strategy == RollbackStrategy.RECORD_ONLY:
-            self._audit_log_record(
-                "record_only_event",
-                step=step,
-                modules=coupled_modules,
-                data={
-                    "distortion": float(distortion) if distortion is not None else None,
-                    "max_distortion": float(max_distortion) if max_distortion is not None else None,
-                    "threshold": self.config.max_isometric_distortion,
-                    "section_crossings": {k: int(v) for k, v in section_crossings.items()},
-                },
-            )
+            elif strategy == RollbackStrategy.RECORD_ONLY:
+                self._audit_log_record(
+                    "record_only_event",
+                    step=step,
+                    modules=coupled_modules,
+                    data={
+                        "distortion": float(distortion) if distortion is not None else None,
+                        "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                        "threshold": self.config.max_isometric_distortion,
+                        "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                    },
+                )
 
+            else:  # ROLLBACK（默认） —— 补齐漏项：必须进入审计日志
+                self._audit_log_record(
+                    "decoupling_rolled_back",
+                    step=step,
+                    modules=coupled_modules,
+                    data={
+                        "distortion": float(distortion) if distortion is not None else None,
+                        "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                        "threshold": self.config.max_isometric_distortion,
+                        "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                        "reason": "isometric_distortion_exceeded",
+                    },
+                )
+
+        # 诊断刷新
         self._refresh_diagnostic_after_decoupling(
             action=action_label,
             distortion=distortion,
             distortion_ok=False,
             write_back_status="rolled_back",
             info=info,
-            rollback_strategy=strategy,
-            pause_applied=pause_applied,
-            watchlist_applied=watchlist_applied,
+            rollback_strategy=(
+                "per_module_mixed" if use_per_module else global_strategy
+            ),
+            pause_applied=global_pause_applied,
+            watchlist_applied=global_watchlist_applied,
+            per_module_strategy_results=per_module_strategy_results,
         )
+
+        # 自动保存快照
+        if self.config.auto_save_diagnostic_snapshots and self.state.audit_log:
+            try:
+                self.state.audit_log.snapshot(step, self.state.last_diagnostic)
+            except Exception:
+                pass
 
         if self.config.verbose:
             print(f"  Decoupling ROLLED BACK in {t_decouple:.2f}s")
-            print(f"  Strategy: {strategy}")
+            if use_per_module:
+                print(f"  Strategy: per_module (mixed)")
+                for m, r in per_module_strategy_results.items():
+                    print(
+                        f"    - {m}: risk={r['risk_score']:.3f} → strategy={r['strategy']}"
+                    )
+            else:
+                print(f"  Strategy: {global_strategy}")
             print(f"  Isometric distortion: {distortion:.4f} (max: {max_distortion:.4f}) "
                   f"EXCEEDS threshold {self.config.max_isometric_distortion:.4f}")
             print(f"  Model parameters NOT modified. Original trajectory preserved.")
-            if pause_applied:
+            if global_pause_applied:
                 print(f"  Pause applied: next {self.config.rollback_pause_steps} steps will skip decoupling")
-            if watchlist_applied:
+            if global_watchlist_applied:
                 print(f"  Watchlist updated: {list(self.state.watchlist)}")
             print(f"  Section intersections: {section_crossings}")
 
@@ -879,13 +1095,16 @@ class TopologyAwareScheduler:
             "distortion": distortion,
             "max_distortion": max_distortion,
             "distortion_ok": False,
-            "rollback_strategy": strategy,
-            "pause_applied": pause_applied,
-            "pause_until_step": self.state.pause_until_step if pause_applied else None,
-            "watchlist_applied": watchlist_applied,
+            "rollback_strategy": (
+                "per_module_mixed" if use_per_module else global_strategy
+            ),
+            "pause_applied": global_pause_applied,
+            "pause_until_step": self.state.pause_until_step if global_pause_applied else None,
+            "watchlist_applied": global_watchlist_applied,
             "current_watchlist": list(self.state.watchlist),
             "section_crossings": section_crossings,
             "module_risks": module_risk_details,
+            "per_module_strategy_results": per_module_strategy_results,
             "overall_risk_level": risk_level,
             "total_decouplings": self.state.total_decouplings,
             "total_rollbacks": self.state.total_rollbacks,
@@ -900,14 +1119,15 @@ class TopologyAwareScheduler:
         info: Dict[str, Any],
     ) -> Dict[str, Dict[str, Any]]:
         """
-        计算每个模块的脱耦风险详情。
+        计算每个模块的脱耦风险详情（训练前风险预案）。
 
         每个模块包含：
         - section_crossings: 截面穿越次数
-        - in_coupled_pair: 是否参与了缠绕对
+        - in_coupled_pair: 是否参与了互缠绕对
+        - is_high_winding: 是否属于高环绕模块
         - winding_number: 环绕数
         - param_change_magnitude: 参数变化幅度（归一化）
-        - distortion_contribution: 对保距误差的贡献估计
+        - distortion_contribution: 对保距误差的贡献估计（0-1 归一化）
         - risk_score: 综合风险分（0-1）
         """
         risk_details: Dict[str, Dict[str, Any]] = {}
@@ -916,6 +1136,32 @@ class TopologyAwareScheduler:
         for pair in metrics.get("coupled_pairs", []):
             coupled_set.add(pair[0])
             coupled_set.add(pair[1])
+
+        high_winding_set = set(metrics.get("high_winding_modules", []))
+
+        per_module_distortion = info.get("per_module_distortion", {})
+
+        raw_contribs: Dict[str, float] = {}
+        for name in trajectory_arrays.keys():
+            pmd = per_module_distortion.get(name)
+            if pmd is not None:
+                raw = float(pmd)
+            else:
+                orig = trajectory_arrays[name]
+                dec = decoupled_arrays.get(name, orig)
+                orig_norm = np.linalg.norm(orig[-1]) if len(orig) > 0 else 1.0
+                if dec.shape[1] >= orig.shape[1]:
+                    dec_last = dec[-1, :orig.shape[1]]
+                else:
+                    dec_last = np.zeros(orig.shape[1])
+                    n = min(orig.shape[1], dec.shape[1])
+                    dec_last[:n] = dec[-1, :n]
+                raw = float(np.linalg.norm(dec_last - orig[-1]) / max(orig_norm, 1e-10))
+            raw_contribs[name] = raw
+
+        max_raw = max(raw_contribs.values()) if raw_contribs else 1.0
+        if max_raw <= 0:
+            max_raw = 1.0
 
         for name in trajectory_arrays.keys():
             orig = trajectory_arrays[name]
@@ -936,26 +1182,108 @@ class TopologyAwareScheduler:
             crossings = int(section_crossings.get(name, 0))
             winding = float(metrics["winding_numbers"].get(name, 0.0))
             in_coupled = name in coupled_set
+            is_high_winding = name in high_winding_set
+
+            distortion_contribution = float(raw_contribs[name] / max_raw)
 
             winding_score = min(winding / 3.0, 1.0)
             change_score = min(change_magnitude / 2.0, 1.0)
             crossing_score = 1.0 - min(crossings / 10.0, 1.0)
+            contrib_score = distortion_contribution
 
             risk_score = float(
-                0.35 * winding_score
-                + 0.35 * change_score
-                + 0.30 * crossing_score
+                0.25 * winding_score
+                + 0.25 * change_score
+                + 0.20 * crossing_score
+                + 0.30 * contrib_score
             )
 
             risk_details[name] = {
                 "section_crossings": crossings,
                 "in_coupled_pair": in_coupled,
+                "is_high_winding": is_high_winding,
                 "winding_number": winding,
                 "param_change_magnitude": change_magnitude,
+                "distortion_contribution": round(distortion_contribution, 4),
                 "risk_score": round(risk_score, 4),
             }
 
         return risk_details
+
+    def _build_risk_plan(
+        self,
+        module_risks: Dict[str, Dict[str, Any]],
+        overall_risk_level: str,
+        would_write_back: bool,
+    ) -> Dict[str, Any]:
+        """
+        根据每个模块的风险细节生成训练前风险预案：
+        - 每个模块的建议动作（write_back/watch/skip/pause）
+        - 按预计改变量排名
+        - 总体建议
+        """
+        module_plan = {}
+        ranking = []
+
+        for name, r in module_risks.items():
+            change_rank_key = -r["param_change_magnitude"]
+            ranking.append((change_rank_key, name))
+            risk_score = r["risk_score"]
+
+            if risk_score < 0.3:
+                suggestion = "write_back"
+                reason = "低风险：环绕、变化量、误差贡献均较低"
+            elif risk_score < 0.55:
+                suggestion = "watch"
+                reason = "中低风险：建议写入后观察后续轨迹"
+            elif risk_score < 0.8:
+                suggestion = "skip"
+                reason = "中高风险：建议跳过本次脱耦或仅加入观察名单"
+            else:
+                suggestion = "pause"
+                reason = "高风险：建议暂停自动脱耦，人工检查参数稳定性"
+
+            module_plan[name] = {
+                **r,
+                "suggestion": suggestion,
+                "suggestion_reason": reason,
+            }
+
+        ranking.sort()
+        param_change_rank = [name for (_, name) in ranking]
+        for i, name in enumerate(param_change_rank):
+            module_plan[name]["param_change_rank"] = i + 1
+
+        if overall_risk_level in ("critical", "high") and not would_write_back:
+            overall_suggestion = "pause_auto_decouple"
+            overall_reason = (
+                f"总体风险等级 = {overall_risk_level}，且模拟结果会回滚；"
+                "建议暂停自动脱耦并调整保距映射参数或训练超参。"
+            )
+        elif overall_risk_level in ("medium", "low") and would_write_back:
+            overall_suggestion = "enable_auto_decouple"
+            overall_reason = (
+                f"总体风险等级 = {overall_risk_level}，模拟写回通过；"
+                "可以放心开启自动脱耦。"
+            )
+        elif overall_risk_level in ("medium", "high") and would_write_back:
+            overall_suggestion = "watch_and_enable"
+            overall_reason = (
+                f"总体风险等级 = {overall_risk_level}，模拟写回通过但偏激进；"
+                "建议开启自动脱耦同时密切关注后续诊断报告。"
+            )
+        else:
+            overall_suggestion = "manual_review"
+            overall_reason = (
+                "当前模拟结果边界不明确，建议先人工 review 再决定是否开启。"
+            )
+
+        return {
+            "module_plan": module_plan,
+            "param_change_rank": param_change_rank,
+            "overall_suggestion": overall_suggestion,
+            "overall_reason": overall_reason,
+        }
 
     def _compute_overall_risk_level(
         self,
@@ -996,6 +1324,7 @@ class TopologyAwareScheduler:
         rollback_strategy: Optional[str] = None,
         pause_applied: bool = False,
         watchlist_applied: bool = False,
+        per_module_strategy_results: Optional[Dict[str, Dict[str, Any]]] = None,
     ) -> None:
         """
         脱耦（或跳过/回滚）后立刻刷新诊断报告。
@@ -1037,6 +1366,11 @@ class TopologyAwareScheduler:
 
         diag["total_decouplings_so_far"] = self.state.total_decouplings
         diag["total_rollbacks_so_far"] = self.state.total_rollbacks
+
+        if per_module_strategy_results is not None:
+            diag["per_module_strategy_results"] = {
+                k: dict(v) for k, v in per_module_strategy_results.items()
+            }
 
         self.state.last_diagnostic = diag
 
@@ -1105,6 +1439,17 @@ class TopologyAwareScheduler:
         if self.state.audit_log is not None:
             audit_summary = self.state.audit_log.summary()
 
+        # 模块级汇总：最近策略 + 累计回滚 + 累计写回
+        modules_strategy_summary: Dict[str, Any] = {}
+        all_modules = list(self.state.module_param_shapes.keys())
+        for name in all_modules:
+            modules_strategy_summary[name] = {
+                "last_strategy": self.state.module_last_strategy.get(name),
+                "total_rollbacks": int(self.state.module_rollback_counts.get(name, 0)),
+                "total_commits": int(self.state.module_commit_counts.get(name, 0)),
+                "in_watchlist": name in self.state.watchlist,
+            }
+
         return {
             "current_step": step,
             "total_decouplings": total_decouplings,
@@ -1115,14 +1460,16 @@ class TopologyAwareScheduler:
             "avg_isometric_distortion": avg_distortion,
             "max_isometric_distortion": max_distortion,
             "avg_entanglement_reduction": avg_reduction,
-            "modules": list(self.state.module_param_shapes.keys()),
+            "modules": all_modules,
             "trajectory_lengths": {
                 n: len(t) for n, t in self.state.trajectory.items()
             },
             "rollback_strategy": self.config.rollback_strategy,
+            "enable_per_module_strategy": self.config.enable_per_module_strategy,
             "watchlist": list(self.state.watchlist),
             "pause_until_step": self.state.pause_until_step if self.state.pause_until_step > 0 else None,
             "is_paused": step < self.state.pause_until_step,
+            "module_strategy_summary": modules_strategy_summary,
             "audit_log": audit_summary,
         }
 
@@ -1159,6 +1506,40 @@ class TopologyAwareScheduler:
             TopologyAuditLog 实例，如果未启用审计日志则返回 None
         """
         return self.state.audit_log
+
+    def save_diagnostic_snapshot(self, step: Optional[int] = None) -> Optional[Dict[str, Any]]:
+        """
+        手动保存当前诊断报告快照（用于后续 compare_diagnostic_snapshots）。
+
+        Args:
+            step: 可选的 step 标签，默认用当前 step
+
+        Returns:
+            保存的快照 dict，或 None（审计未启用时）
+        """
+        if self.state.audit_log is None:
+            return None
+        s = step if step is not None else self.state.current_step
+        diag = dict(self.state.last_diagnostic) if self.state.last_diagnostic else {
+            "status": "no_data",
+            "message": "No diagnostic data yet",
+        }
+        return self.state.audit_log.snapshot(s, diag)
+
+    def compare_diagnostic_snapshots(self, step_a: int, step_b: int) -> Dict[str, Any]:
+        """
+        对比两个已保存的诊断快照，给出缠绕变化和复盘结论。
+
+        Args:
+            step_a: 起始快照的 step
+            step_b: 结束快照的 step
+
+        Returns:
+            对比报告（缠绕变化、互缠绕变化、穿越变化、回滚/写回数变化、结论）
+        """
+        if self.state.audit_log is None:
+            return {"error": "audit_log_disabled"}
+        return self.state.audit_log.compare_snapshots(step_a, step_b)
 
     def force_decoupling(self) -> Dict[str, Any]:
         """
