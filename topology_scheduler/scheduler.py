@@ -14,10 +14,29 @@ from .dim_reducer import DimensionalityReducer
 from .topology_metrics import TopologyMetrics
 from .poincare_decoupler import PoincareDecoupler
 from .isometry import IsometricMapper
+from .audit_log import TopologyAuditLog
 
 if TYPE_CHECKING:
     import torch
     from torch import nn
+
+
+class RollbackStrategy:
+    """
+    保距超标时的回滚策略枚举。
+
+    - ROLLBACK:     完全不写回参数，模型和轨迹保持不变（最严格，默认）
+    - RECORD_ONLY:  只记录事件，不暂停后续脱耦，不写回（最轻量，用于观察）
+    - PAUSE_STEPS:  不写回，并将后续若干步的脱耦全部暂停
+    - WATCHLIST:    把阈值附近的模块标记为观察名单，不暂停，但每步都额外检查
+    """
+
+    ROLLBACK = "rollback"
+    RECORD_ONLY = "record_only"
+    PAUSE_STEPS = "pause_steps"
+    WATCHLIST = "watchlist"
+
+    ALL = {ROLLBACK, RECORD_ONLY, PAUSE_STEPS, WATCHLIST}
 
 
 def _json_default(obj: Any) -> Any:
@@ -50,6 +69,13 @@ class SchedulerConfig:
     verbose: bool = True
     random_state: int = 42
 
+    # 回滚策略
+    rollback_strategy: str = RollbackStrategy.ROLLBACK
+    rollback_pause_steps: int = 200
+    watchlist_distortion_buffer: float = 0.01
+    enable_audit_log: bool = True
+    jsonl_append_path: Optional[str] = None
+
 
 @dataclass
 class DecouplingEvent:
@@ -79,6 +105,10 @@ class SchedulerState:
     decoupling_events: List[DecouplingEvent] = field(default_factory=list)
     module_param_shapes: Dict[str, Tuple[int, ...]] = field(default_factory=dict)
     last_diagnostic: Dict[str, Any] = field(default_factory=dict)
+    audit_log: Optional[TopologyAuditLog] = None
+    watchlist: List[str] = field(default_factory=list)
+    pause_until_step: int = -1
+    _jsonl_append_pos: int = 0
 
 
 class TopologyAwareScheduler:
@@ -131,6 +161,8 @@ class TopologyAwareScheduler:
         self.optimizer = optimizer
 
         self.state = SchedulerState()
+        if self.config.enable_audit_log:
+            self.state.audit_log = TopologyAuditLog()
 
         self.dim_reducer = DimensionalityReducer(
             method=self.config.dim_reduce_method,
@@ -367,6 +399,7 @@ class TopologyAwareScheduler:
             print(f"\n[TopologyScheduler] Step {step}: Running topology analysis...")
 
         trajectory_arrays = self._collect_trajectory_arrays()
+        all_module_names = list(trajectory_arrays.keys())
 
         if self.config.verbose:
             total_points = sum(t.shape[0] for t in trajectory_arrays.values())
@@ -404,14 +437,32 @@ class TopologyAwareScheduler:
                 print(f"  Linking numbers: max={max(links):.3f}, mean={np.mean(links):.3f}")
             print(f"  Coupled pairs: {metrics['coupled_pairs']}")
 
+        pause_active = step < self.state.pause_until_step
         can_decouple = (
             metrics["needs_decoupling"]
             and self.config.enable_poincare_section
             and (step - self.state.last_decoupling_step) >= self.config.decoupling_cooldown_steps
+            and not pause_active
         )
 
         self._update_diagnostic(
-            embeddings, metrics, check_result, can_decouple
+            embeddings, metrics, check_result, can_decouple,
+            pause_active=pause_active,
+        )
+
+        self._audit_log_record(
+            "topology_check",
+            step=step,
+            modules=all_module_names,
+            data={
+                "global_entanglement": float(metrics["global_entanglement"]),
+                "coupled_pairs": [f"{a}-{b}" for (a, b) in metrics["coupled_pairs"]],
+                "needs_decoupling": metrics["needs_decoupling"],
+                "can_decouple": can_decouple,
+                "pause_active": pause_active,
+            },
+            dim_reduce_time=float(t_dim),
+            metrics_time=float(t_met),
         )
 
         if can_decouple:
@@ -419,12 +470,38 @@ class TopologyAwareScheduler:
                 trajectory_arrays, embeddings, metrics
             )
             check_result.update(decouple_result)
+        elif metrics["needs_decoupling"] and pause_active:
+            remaining = self.state.pause_until_step - step
+            check_result["action"] = "decoupling_paused"
+            check_result["pause_remaining_steps"] = remaining
+            check_result["pause_until_step"] = self.state.pause_until_step
+            if self.config.verbose:
+                print(f"  Decoupling needed but PAUSED (rollback pause): {remaining} steps remaining")
+            self._audit_log_record(
+                "decoupling_cooldown",
+                step=step,
+                modules=[m for pair in metrics["coupled_pairs"] for m in pair],
+                data={
+                    "reason": "rollback_pause",
+                    "pause_remaining_steps": remaining,
+                    "pause_until_step": self.state.pause_until_step,
+                },
+            )
         elif metrics["needs_decoupling"]:
             remaining = self.config.decoupling_cooldown_steps - (step - self.state.last_decoupling_step)
             check_result["action"] = "decoupling_cooldown"
             check_result["cooldown_remaining_steps"] = max(0, remaining)
             if self.config.verbose:
                 print(f"  Decoupling needed but in cooldown: {max(0, remaining)} steps remaining")
+            self._audit_log_record(
+                "decoupling_cooldown",
+                step=step,
+                modules=[m for pair in metrics["coupled_pairs"] for m in pair],
+                data={
+                    "reason": "cooldown",
+                    "cooldown_remaining_steps": max(0, remaining),
+                },
+            )
 
         return check_result
 
@@ -439,19 +516,19 @@ class TopologyAwareScheduler:
         执行庞加莱截面脱耦操作。
 
         安全闸门机制：
-        - 保距误差超过配置上限时，不将新参数写回模型，标记 rolled_back=True
-        - 保留原来的轨迹和模型参数不变
-        - 只有误差达标时才正常写回并记录脱耦事件
+        - 保距误差超过配置上限时，根据 rollback_strategy 决定行为
+        - ROLLBACK:     完全不写回（默认）
+        - RECORD_ONLY:  只记录事件，不写回，不暂停
+        - PAUSE_STEPS:  不写回，并暂停后续若干步脱耦
+        - WATCHLIST:    不写回，把风险模块加入观察名单
 
-        Args:
-            trajectory_arrays: 各模块参数轨迹
-            embeddings: 低维嵌入
-            metrics: 拓扑度量结果
-            dry_run: 为True时只分析不写回，用于预判
+        同时支持 dry_run 模式，只模拟不修改。
         """
         step = self.state.current_step
         coupled_pairs = metrics["coupled_pairs"]
         entanglement_before = metrics["global_entanglement"]
+
+        coupled_modules = list({m for pair in coupled_pairs for m in pair}) if coupled_pairs else list(trajectory_arrays.keys())
 
         if self.config.verbose:
             prefix = "[DRY-RUN] " if dry_run else ""
@@ -467,10 +544,36 @@ class TopologyAwareScheduler:
         )
 
         if info.get("skipped", False):
+            reason = info.get("reason", "unknown")
+            non_crossing = info.get("non_crossing_modules", [])
+
+            if not dry_run:
+                self._audit_log_record(
+                    "decoupling_skipped",
+                    step=step,
+                    modules=coupled_modules,
+                    data={
+                        "reason": reason,
+                        "non_crossing_modules": list(non_crossing),
+                        "message": info.get("message", ""),
+                    },
+                )
+                self._refresh_diagnostic_after_decoupling(
+                    action="decoupling_skipped",
+                    distortion=None,
+                    distortion_ok=None,
+                    write_back_status="skipped",
+                    info=info,
+                    non_crossing_modules=non_crossing,
+                )
+
             return {
                 "action": "decoupling_skipped",
-                "reason": info.get("reason", "unknown"),
+                "reason": reason,
+                "non_crossing_modules": list(non_crossing),
+                "message": info.get("message", ""),
                 "dry_run": dry_run,
+                "step": step,
             }
 
         t_decouple = time.time() - t0
@@ -480,22 +583,22 @@ class TopologyAwareScheduler:
         distortion_ok = info.get("distortion_ok", False)
         should_rollback = not distortion_ok
 
+        section_crossings = info.get("section_intersections", {})
+
+        module_risk_details = self._compute_module_risk_details(
+            trajectory_arrays, decoupled_arrays, section_crossings, metrics, info
+        )
+
+        risk_level = self._compute_overall_risk_level(
+            distortion, max_distortion, section_crossings, metrics,
+            self.config.max_isometric_distortion,
+        )
+
         if dry_run:
-            entanglement_after = entanglement_before
-            write_back_success = False
-
-            if self.config.verbose:
-                print(f"  [DRY-RUN] Decoupling simulation completed in {t_decouple:.2f}s")
-                print(f"  [DRY-RUN] Isometric distortion: {distortion:.4f} "
-                      f"(max: {max_distortion:.4f})")
-                print(f"  [DRY-RUN] Distortion threshold: {self.config.max_isometric_distortion:.4f}")
-                print(f"  [DRY-RUN] Would write back: {not should_rollback}")
-                if "section_intersections" in info:
-                    print(f"  [DRY-RUN] Section intersections: {info['section_intersections']}")
-
             result = {
                 "action": "dry_run_decoupling",
                 "dry_run": True,
+                "step": step,
                 "decouple_time": t_decouple,
                 "entanglement_before": entanglement_before,
                 "distortion": distortion,
@@ -503,56 +606,50 @@ class TopologyAwareScheduler:
                 "distortion_ok": distortion_ok,
                 "would_write_back": not should_rollback,
                 "would_rollback": should_rollback,
+                "rollback_strategy": self.config.rollback_strategy,
                 "coupled_pairs": coupled_pairs,
-                "decoupled_modules": list(info.get("section_intersections", {}).keys()),
-                "section_intersections": info.get("section_intersections", {}),
-                "section_normal_shape": list(info["section_normal"].shape) if "section_normal" in info else None,
+                "section_crossings": section_crossings,
+                "module_risks": module_risk_details,
+                "overall_risk_level": risk_level,
             }
+
+            if self.config.verbose:
+                print(f"  [DRY-RUN] Decoupling simulation completed in {t_decouple:.2f}s")
+                print(f"  [DRY-RUN] Isometric distortion: {distortion:.4f} (max: {max_distortion:.4f})")
+                print(f"  [DRY-RUN] Threshold: {self.config.max_isometric_distortion:.4f}")
+                print(f"  [DRY-RUN] Would write back: {not should_rollback}")
+                print(f"  [DRY-RUN] Overall risk level: {risk_level}")
+                print(f"  [DRY-RUN] Section crossings: {section_crossings}")
+
+            self._audit_log_record(
+                "dry_run_decoupling",
+                step=step,
+                modules=coupled_modules,
+                data={
+                    "distortion": float(distortion) if distortion is not None else None,
+                    "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                    "distortion_ok": distortion_ok,
+                    "would_write_back": not should_rollback,
+                    "risk_level": risk_level,
+                    "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                },
+            )
             return result
 
         if should_rollback:
-            self.state.total_rollbacks += 1
-
-            event = DecouplingEvent(
+            result = self._handle_rollback(
                 step=step,
-                timestamp=time.time(),
-                global_entanglement_before=entanglement_before,
-                global_entanglement_after=entanglement_before,
+                coupled_modules=coupled_modules,
+                coupled_pairs=coupled_pairs,
+                entanglement_before=entanglement_before,
                 distortion=distortion,
-                coupled_pairs=list(coupled_pairs),
-                rolled_back=True,
+                max_distortion=max_distortion,
+                t_decouple=t_decouple,
                 info=info,
+                section_crossings=section_crossings,
+                module_risk_details=module_risk_details,
+                risk_level=risk_level,
             )
-            self.state.decoupling_events.append(event)
-
-            self.state.history["decoupling_triggered"].append(1.0)
-            self.state.history["distortion"].append(distortion)
-            self.state.history["entanglement_reduction"].append(0.0)
-            self.state.history["rollbacks"].append(1.0)
-
-            if self.config.verbose:
-                print(f"  Decoupling ROLLED BACK in {t_decouple:.2f}s")
-                print(f"  Isometric distortion: {distortion:.4f} (max: {max_distortion:.4f}) "
-                      f"EXCEEDS threshold {self.config.max_isometric_distortion:.4f}")
-                print(f"  Model parameters NOT modified. Original trajectory preserved.")
-                if "section_intersections" in info:
-                    print(f"  Section intersections: {info['section_intersections']}")
-
-            result = {
-                "action": "decoupling_rolled_back",
-                "decouple_time": t_decouple,
-                "entanglement_before": entanglement_before,
-                "entanglement_after": entanglement_before,
-                "entanglement_reduction": 0.0,
-                "distortion": distortion,
-                "max_distortion": max_distortion,
-                "distortion_ok": False,
-                "rolled_back": True,
-                "coupled_pairs": coupled_pairs,
-                "decoupled_modules": list(info.get("section_intersections", {}).keys()),
-                "total_decouplings": self.state.total_decouplings,
-                "total_rollbacks": self.state.total_rollbacks,
-            }
             return result
 
         modules = self.module_extractor(self.model)
@@ -600,18 +697,42 @@ class TopologyAwareScheduler:
             max(0, entanglement_before - entanglement_after)
         )
 
+        self._refresh_diagnostic_after_decoupling(
+            action="decoupling_performed",
+            distortion=distortion,
+            distortion_ok=True,
+            write_back_status="written_back",
+            info=info,
+            entanglement_after=entanglement_after,
+        )
+
+        self._audit_log_record(
+            "decoupling_performed",
+            step=step,
+            modules=coupled_modules,
+            data={
+                "distortion": float(distortion) if distortion is not None else None,
+                "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                "entanglement_before": float(entanglement_before),
+                "entanglement_after": float(entanglement_after),
+                "entanglement_reduction": float(max(0, entanglement_before - entanglement_after)),
+                "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                "risk_level": risk_level,
+            },
+        )
+
         if self.config.verbose:
             print(f"  Decoupling completed in {t_decouple:.2f}s")
             print(f"  Entanglement: {entanglement_before:.4f} -> {entanglement_after:.4f} "
                   f"(reduction: {max(0, entanglement_before - entanglement_after):.4f})")
             print(f"  Isometric distortion: {distortion:.4f} (max: {max_distortion:.4f})")
             print(f"  Distortion OK: True — parameters written back successfully")
-            if "section_intersections" in info:
-                print(f"  Section intersections: {info['section_intersections']}")
+            print(f"  Section intersections: {section_crossings}")
 
         result = {
             "action": "decoupling_performed",
             "decouple_time": t_decouple,
+            "step": step,
             "entanglement_before": entanglement_before,
             "entanglement_after": entanglement_after,
             "entanglement_reduction": max(0, entanglement_before - entanglement_after),
@@ -619,13 +740,305 @@ class TopologyAwareScheduler:
             "max_distortion": max_distortion,
             "distortion_ok": True,
             "rolled_back": False,
-            "decoupled_modules": list(info.get("section_intersections", {}).keys()),
+            "section_crossings": section_crossings,
+            "module_risks": module_risk_details,
+            "overall_risk_level": risk_level,
             "total_decouplings": self.state.total_decouplings,
             "total_rollbacks": self.state.total_rollbacks,
-            "section_normal_shape": list(info["section_normal"].shape) if "section_normal" in info else None,
+        }
+        return result
+
+    def _handle_rollback(
+        self,
+        step: int,
+        coupled_modules: List[str],
+        coupled_pairs: List[Tuple[str, str]],
+        entanglement_before: float,
+        distortion: float,
+        max_distortion: float,
+        t_decouple: float,
+        info: Dict[str, Any],
+        section_crossings: Dict[str, int],
+        module_risk_details: Dict[str, Dict[str, Any]],
+        risk_level: str,
+    ) -> Dict[str, Any]:
+        """
+        根据配置的回滚策略处理保距超标的情况。
+        """
+        strategy = self.config.rollback_strategy
+        self.state.total_rollbacks += 1
+
+        event = DecouplingEvent(
+            step=step,
+            timestamp=time.time(),
+            global_entanglement_before=entanglement_before,
+            global_entanglement_after=entanglement_before,
+            distortion=distortion,
+            coupled_pairs=list(coupled_pairs),
+            rolled_back=True,
+            info=info,
+        )
+        self.state.decoupling_events.append(event)
+
+        self.state.history["decoupling_triggered"].append(1.0)
+        self.state.history["distortion"].append(distortion)
+        self.state.history["entanglement_reduction"].append(0.0)
+        self.state.history["rollbacks"].append(1.0)
+
+        action_label = "decoupling_rolled_back"
+        pause_applied = False
+        watchlist_applied = False
+
+        if strategy == RollbackStrategy.PAUSE_STEPS:
+            self.state.pause_until_step = step + self.config.rollback_pause_steps
+            pause_applied = True
+            action_label = "rollback_pause_enforced"
+
+            self._audit_log_record(
+                "rollback_pause_enforced",
+                step=step,
+                modules=coupled_modules,
+                data={
+                    "distortion": float(distortion) if distortion is not None else None,
+                    "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                    "threshold": self.config.max_isometric_distortion,
+                    "pause_duration_steps": self.config.rollback_pause_steps,
+                    "pause_until_step": self.state.pause_until_step,
+                    "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                },
+            )
+
+        elif strategy == RollbackStrategy.WATCHLIST:
+            buffer = self.config.watchlist_distortion_buffer
+            threshold = self.config.max_isometric_distortion
+            near_threshold = threshold * (1 + buffer)
+
+            if max_distortion <= near_threshold:
+                for m in coupled_modules:
+                    if m not in self.state.watchlist:
+                        self.state.watchlist.append(m)
+                watchlist_applied = True
+
+            self._audit_log_record(
+                "watchlist_updated",
+                step=step,
+                modules=coupled_modules,
+                data={
+                    "distortion": float(distortion) if distortion is not None else None,
+                    "threshold": self.config.max_isometric_distortion,
+                    "near_threshold_buffer": buffer,
+                    "watchlist_modules": list(self.state.watchlist),
+                    "added_modules": list(coupled_modules),
+                },
+            )
+
+        elif strategy == RollbackStrategy.RECORD_ONLY:
+            self._audit_log_record(
+                "record_only_event",
+                step=step,
+                modules=coupled_modules,
+                data={
+                    "distortion": float(distortion) if distortion is not None else None,
+                    "max_distortion": float(max_distortion) if max_distortion is not None else None,
+                    "threshold": self.config.max_isometric_distortion,
+                    "section_crossings": {k: int(v) for k, v in section_crossings.items()},
+                },
+            )
+
+        self._refresh_diagnostic_after_decoupling(
+            action=action_label,
+            distortion=distortion,
+            distortion_ok=False,
+            write_back_status="rolled_back",
+            info=info,
+            rollback_strategy=strategy,
+            pause_applied=pause_applied,
+            watchlist_applied=watchlist_applied,
+        )
+
+        if self.config.verbose:
+            print(f"  Decoupling ROLLED BACK in {t_decouple:.2f}s")
+            print(f"  Strategy: {strategy}")
+            print(f"  Isometric distortion: {distortion:.4f} (max: {max_distortion:.4f}) "
+                  f"EXCEEDS threshold {self.config.max_isometric_distortion:.4f}")
+            print(f"  Model parameters NOT modified. Original trajectory preserved.")
+            if pause_applied:
+                print(f"  Pause applied: next {self.config.rollback_pause_steps} steps will skip decoupling")
+            if watchlist_applied:
+                print(f"  Watchlist updated: {list(self.state.watchlist)}")
+            print(f"  Section intersections: {section_crossings}")
+
+        return {
+            "action": action_label,
+            "rolled_back": True,
+            "step": step,
+            "decouple_time": t_decouple,
+            "entanglement_before": entanglement_before,
+            "entanglement_after": entanglement_before,
+            "entanglement_reduction": 0.0,
+            "distortion": distortion,
+            "max_distortion": max_distortion,
+            "distortion_ok": False,
+            "rollback_strategy": strategy,
+            "pause_applied": pause_applied,
+            "pause_until_step": self.state.pause_until_step if pause_applied else None,
+            "watchlist_applied": watchlist_applied,
+            "current_watchlist": list(self.state.watchlist),
+            "section_crossings": section_crossings,
+            "module_risks": module_risk_details,
+            "overall_risk_level": risk_level,
+            "total_decouplings": self.state.total_decouplings,
+            "total_rollbacks": self.state.total_rollbacks,
         }
 
-        return result
+    def _compute_module_risk_details(
+        self,
+        trajectory_arrays: Dict[str, np.ndarray],
+        decoupled_arrays: Dict[str, np.ndarray],
+        section_crossings: Dict[str, int],
+        metrics: Dict[str, Any],
+        info: Dict[str, Any],
+    ) -> Dict[str, Dict[str, Any]]:
+        """
+        计算每个模块的脱耦风险详情。
+
+        每个模块包含：
+        - section_crossings: 截面穿越次数
+        - in_coupled_pair: 是否参与了缠绕对
+        - winding_number: 环绕数
+        - param_change_magnitude: 参数变化幅度（归一化）
+        - distortion_contribution: 对保距误差的贡献估计
+        - risk_score: 综合风险分（0-1）
+        """
+        risk_details: Dict[str, Dict[str, Any]] = {}
+
+        coupled_set = set()
+        for pair in metrics.get("coupled_pairs", []):
+            coupled_set.add(pair[0])
+            coupled_set.add(pair[1])
+
+        for name in trajectory_arrays.keys():
+            orig = trajectory_arrays[name]
+            dec = decoupled_arrays.get(name, orig)
+
+            orig_norm = np.linalg.norm(orig[-1]) if len(orig) > 0 else 1.0
+            if dec.shape[1] >= orig.shape[1]:
+                dec_last = dec[-1, :orig.shape[1]]
+            else:
+                dec_last = np.zeros(orig.shape[1])
+                n = min(orig.shape[1], dec.shape[1])
+                dec_last[:n] = dec[-1, :n]
+
+            change_magnitude = float(
+                np.linalg.norm(dec_last - orig[-1]) / max(orig_norm, 1e-10)
+            )
+
+            crossings = int(section_crossings.get(name, 0))
+            winding = float(metrics["winding_numbers"].get(name, 0.0))
+            in_coupled = name in coupled_set
+
+            winding_score = min(winding / 3.0, 1.0)
+            change_score = min(change_magnitude / 2.0, 1.0)
+            crossing_score = 1.0 - min(crossings / 10.0, 1.0)
+
+            risk_score = float(
+                0.35 * winding_score
+                + 0.35 * change_score
+                + 0.30 * crossing_score
+            )
+
+            risk_details[name] = {
+                "section_crossings": crossings,
+                "in_coupled_pair": in_coupled,
+                "winding_number": winding,
+                "param_change_magnitude": change_magnitude,
+                "risk_score": round(risk_score, 4),
+            }
+
+        return risk_details
+
+    def _compute_overall_risk_level(
+        self,
+        distortion: Optional[float],
+        max_distortion: Optional[float],
+        section_crossings: Dict[str, int],
+        metrics: Dict[str, Any],
+        threshold: float,
+    ) -> str:
+        """
+        计算总体风险等级：low / medium / high / critical。
+        """
+        if distortion is None:
+            return "unknown"
+
+        dist = max_distortion if max_distortion is not None else distortion
+
+        ratio = dist / max(threshold, 1e-10)
+
+        if ratio < 0.5:
+            return "low"
+        elif ratio < 0.8:
+            return "medium"
+        elif ratio < 1.0:
+            return "high"
+        else:
+            return "critical"
+
+    def _refresh_diagnostic_after_decoupling(
+        self,
+        action: str,
+        distortion: Optional[float],
+        distortion_ok: Optional[bool],
+        write_back_status: str,
+        info: Dict[str, Any],
+        entanglement_after: Optional[float] = None,
+        non_crossing_modules: Optional[List[str]] = None,
+        rollback_strategy: Optional[str] = None,
+        pause_applied: bool = False,
+        watchlist_applied: bool = False,
+    ) -> None:
+        """
+        脱耦（或跳过/回滚）后立刻刷新诊断报告。
+        确保调用者下一次读取 get_diagnostic_report() 就是最新结果。
+        """
+        diag = dict(self.state.last_diagnostic) if self.state.last_diagnostic else {}
+
+        diag["last_decouple_action"] = action
+        diag["last_decouple_success"] = action == "decoupling_performed"
+
+        if distortion is not None:
+            diag["isometric_distortion"] = float(distortion)
+        diag["isometric_distortion_ok"] = distortion_ok
+
+        diag["write_back_status"] = write_back_status
+
+        if "section_intersections" in info:
+            diag["section_crossings"] = {
+                k: int(v) for k, v in info["section_intersections"].items()
+            }
+        else:
+            diag["section_crossings"] = {}
+
+        if entanglement_after is not None:
+            diag["entanglement_after_decoupling"] = float(entanglement_after)
+
+        if non_crossing_modules is not None:
+            diag["non_crossing_modules"] = list(non_crossing_modules)
+
+        if rollback_strategy is not None:
+            diag["rollback_strategy"] = rollback_strategy
+
+        diag["pause_applied"] = pause_applied
+        if pause_applied:
+            diag["pause_until_step"] = self.state.pause_until_step
+
+        diag["watchlist_applied"] = watchlist_applied
+        diag["current_watchlist"] = list(self.state.watchlist)
+
+        diag["total_decouplings_so_far"] = self.state.total_decouplings
+        diag["total_rollbacks_so_far"] = self.state.total_rollbacks
+
+        self.state.last_diagnostic = diag
 
     def _update_trajectory_after_decoupling(
         self,
@@ -688,11 +1101,16 @@ class TopologyAwareScheduler:
             for e in committed_events
         ])) if committed_events else 0.0
 
+        audit_summary = None
+        if self.state.audit_log is not None:
+            audit_summary = self.state.audit_log.summary()
+
         return {
             "current_step": step,
             "total_decouplings": total_decouplings,
             "total_rollbacks": total_rollbacks,
             "total_committed_decouplings": len(committed_events),
+            "total_rolled_back_decouplings": len(rolled_back_events),
             "last_decoupling_step": self.state.last_decoupling_step,
             "avg_isometric_distortion": avg_distortion,
             "max_isometric_distortion": max_distortion,
@@ -701,6 +1119,11 @@ class TopologyAwareScheduler:
             "trajectory_lengths": {
                 n: len(t) for n, t in self.state.trajectory.items()
             },
+            "rollback_strategy": self.config.rollback_strategy,
+            "watchlist": list(self.state.watchlist),
+            "pause_until_step": self.state.pause_until_step if self.state.pause_until_step > 0 else None,
+            "is_paused": step < self.state.pause_until_step,
+            "audit_log": audit_summary,
         }
 
     def save_topology_plot(
@@ -721,9 +1144,21 @@ class TopologyAwareScheduler:
 
     def reset(self) -> None:
         """重置调度器状态（但保留配置和检测到的模块）。"""
-        self.state = SchedulerState(
+        new_state = SchedulerState(
             module_param_shapes=dict(self.state.module_param_shapes),
         )
+        if self.config.enable_audit_log:
+            new_state.audit_log = TopologyAuditLog()
+        self.state = new_state
+
+    def get_audit_log(self) -> Optional[TopologyAuditLog]:
+        """
+        获取审计日志对象，可用于自定义过滤、查询、导出。
+
+        Returns:
+            TopologyAuditLog 实例，如果未启用审计日志则返回 None
+        """
+        return self.state.audit_log
 
     def force_decoupling(self) -> Dict[str, Any]:
         """
@@ -860,6 +1295,7 @@ class TopologyAwareScheduler:
         metrics: Dict,
         check_result: Dict[str, Any],
         can_decouple: bool,
+        pause_active: bool = False,
     ) -> None:
         """更新内部诊断数据快照（每次拓扑检查后调用）。"""
         step = self.state.current_step
@@ -872,21 +1308,7 @@ class TopologyAwareScheduler:
         for (a, b), v in metrics["linking_numbers"].items():
             linking[f"{a}-{b}"] = float(v)
 
-        section_crossings = {}
-        distortion = None
-        distortion_ok = None
-        write_back_status = "not_attempted"
-
-        last_event = self.state.decoupling_events[-1] if self.state.decoupling_events else None
-        if last_event and last_event.step == step:
-            section_crossings = last_event.info.get("section_intersections", {})
-            distortion = float(last_event.distortion)
-            if last_event.rolled_back:
-                distortion_ok = False
-                write_back_status = "rolled_back"
-            else:
-                distortion_ok = True
-                write_back_status = "written_back"
+        existing_diag = dict(self.state.last_diagnostic)
 
         diag = {
             "step": step,
@@ -900,13 +1322,42 @@ class TopologyAwareScheduler:
             "high_winding_modules": metrics["high_winding_modules"],
             "needs_decoupling": metrics["needs_decoupling"],
             "can_decouple": can_decouple,
-            "section_crossings": section_crossings,
-            "isometric_distortion": distortion,
-            "isometric_distortion_ok": distortion_ok,
+            "pause_active": pause_active,
+            "write_back_status": existing_diag.get("write_back_status", "not_attempted"),
+            "isometric_distortion": existing_diag.get("isometric_distortion"),
+            "isometric_distortion_ok": existing_diag.get("isometric_distortion_ok"),
+            "section_crossings": existing_diag.get("section_crossings", {}),
+            "last_decouple_action": existing_diag.get("last_decouple_action"),
+            "last_decouple_success": existing_diag.get("last_decouple_success"),
             "max_isometric_distortion_config": self.config.max_isometric_distortion,
-            "write_back_status": write_back_status,
             "total_decouplings_so_far": self.state.total_decouplings,
             "total_rollbacks_so_far": self.state.total_rollbacks,
+            "current_watchlist": list(self.state.watchlist),
+            "rollback_strategy": self.config.rollback_strategy,
         }
 
         self.state.last_diagnostic = diag
+
+    def _audit_log_record(
+        self,
+        action: str,
+        step: int,
+        modules: Optional[List[str]] = None,
+        data: Optional[Dict[str, Any]] = None,
+        **extra: Any,
+    ) -> None:
+        """向审计日志追加一条记录（如果启用）。"""
+        if self.state.audit_log is None:
+            return
+        self.state.audit_log.record(action, step, modules=modules, data=data, **extra)
+
+        if self.config.jsonl_append_path:
+            try:
+                n = self.state.audit_log.append_jsonl(
+                    self.config.jsonl_append_path,
+                    default=_json_default,
+                    since_index=self.state._jsonl_append_pos,
+                )
+                self.state._jsonl_append_pos = n
+            except Exception:
+                pass

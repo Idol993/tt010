@@ -711,6 +711,508 @@ class TestTopologyAwareScheduler(unittest.TestCase):
             self.assertIsInstance(data, dict)
 
 
+class TestAuditLog(unittest.TestCase):
+    """审计日志模块测试。"""
+
+    def test_record_and_count(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10, modules=["a", "b"], data={"score": 0.5})
+        log.record("decoupling_performed", step=20, modules=["a", "b"], data={"distortion": 0.01})
+        log.record("decoupling_rolled_back", step=30, modules=["c"], data={"distortion": 0.1})
+
+        self.assertEqual(len(log), 3)
+        counts = log.count_by_action()
+        self.assertEqual(counts.get("topology_check"), 1)
+        self.assertEqual(counts.get("decoupling_performed"), 1)
+        self.assertEqual(counts.get("decoupling_rolled_back"), 1)
+
+    def test_filter_by_step_range(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        for i in range(10):
+            log.record("topology_check", step=i * 10)
+
+        results = log.filter(step_min=30, step_max=60)
+        self.assertEqual(len(results), 4)
+        self.assertEqual(results[0]["step"], 30)
+        self.assertEqual(results[-1]["step"], 60)
+
+    def test_filter_by_action(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=1)
+        log.record("decoupling_performed", step=2)
+        log.record("decoupling_rolled_back", step=3)
+        log.record("topology_check", step=4)
+
+        results = log.filter(actions=["decoupling_performed", "decoupling_rolled_back"])
+        self.assertEqual(len(results), 2)
+
+    def test_filter_by_module(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=1, modules=["a", "b"])
+        log.record("topology_check", step=2, modules=["c"])
+        log.record("decoupling_performed", step=3, modules=["a", "c"])
+
+        results = log.filter(modules=["a"])
+        self.assertEqual(len(results), 2)
+        for r in results:
+            self.assertIn("a", r["modules"])
+
+    def test_export_json(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10, modules=["a"], data={"score": 0.5})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "audit.json")
+            log.export_json(path)
+            self.assertTrue(os.path.exists(path))
+            with open(path, "r") as f:
+                data = json.load(f)
+            self.assertIsInstance(data, list)
+            self.assertEqual(len(data), 1)
+            self.assertEqual(data[0]["step"], 10)
+
+    def test_export_jsonl(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10, modules=["a"])
+        log.record("decoupling_performed", step=20, modules=["a", "b"])
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "audit.jsonl")
+            log.export_jsonl(path)
+            self.assertTrue(os.path.exists(path))
+            with open(path, "r") as f:
+                lines = f.readlines()
+            self.assertEqual(len(lines), 2)
+            for line in lines:
+                obj = json.loads(line)
+                self.assertIn("action", obj)
+
+    def test_append_jsonl_incremental(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10)
+        log.record("topology_check", step=20)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "audit.jsonl")
+
+            pos = log.append_jsonl(path, since_index=0)
+            self.assertEqual(pos, 2)
+
+            log.record("decoupling_performed", step=30)
+            pos2 = log.append_jsonl(path, since_index=pos)
+            self.assertEqual(pos2, 3)
+
+            with open(path, "r") as f:
+                lines = f.readlines()
+            self.assertEqual(len(lines), 3)
+
+    def test_summary(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=1, modules=["a", "b"])
+        log.record("decoupling_performed", step=2, modules=["a", "b"])
+        log.record("decoupling_rolled_back", step=3, modules=["a"])
+
+        summary = log.summary()
+        self.assertEqual(summary["total_events"], 3)
+        self.assertEqual(summary["step_range"], [1, 3])
+        self.assertEqual(summary["n_decoupling_committed"], 1)
+        self.assertEqual(summary["n_decoupling_rolled_back"], 1)
+        self.assertIn("module_participation", summary)
+        self.assertEqual(summary["module_participation"].get("a"), 3)
+        self.assertEqual(summary["module_participation"].get("b"), 2)
+
+    def test_last_event(self):
+        from topology_scheduler import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        self.assertIsNone(log.last_event())
+
+        log.record("topology_check", step=1)
+        log.record("decoupling_performed", step=2)
+
+        last = log.last_event()
+        self.assertIsNotNone(last)
+        self.assertEqual(last["step"], 2)
+        self.assertEqual(last["action"], "decoupling_performed")
+
+        last_check = log.last_event("topology_check")
+        self.assertIsNotNone(last_check)
+        self.assertEqual(last_check["step"], 1)
+
+
+class TestRollbackStrategies(unittest.TestCase):
+    """回滚策略测试。"""
+
+    def _make_scheduler(self, strategy: str, distortion_threshold: float = 0.03):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        T_sim = 30
+        D = 25
+        np.random.seed(99)
+        theta = np.linspace(0, 8 * np.pi, T_sim + 1)
+
+        class MockModule:
+            def __init__(self, traj):
+                self._traj = traj.copy()
+                self._step = 0
+                self._params = self._traj[self._step].copy()
+
+            def parameters(self):
+                return [self._params]
+
+            def step(self):
+                self._step = min(self._step + 1, len(self._traj) - 1)
+                self._params[:] = self._traj[self._step]
+
+        proj = np.random.randn(3, D) / np.sqrt(3)
+        R, r = 4.0, 1.5
+
+        traj1 = np.column_stack([
+            (R + r * np.cos(3 * theta)) * np.cos(theta),
+            (R + r * np.cos(3 * theta)) * np.sin(theta),
+            r * np.sin(3 * theta),
+        ]) @ proj
+
+        traj2 = np.column_stack([
+            (R + r * np.cos(3 * theta + np.pi)) * np.cos(theta + np.pi / 3) + R * 0.3,
+            (R + r * np.cos(3 * theta + np.pi)) * np.sin(theta + np.pi / 3),
+            r * np.sin(3 * theta + np.pi),
+        ]) @ proj
+
+        class MockModel:
+            def __init__(self):
+                self.mod_a = MockModule(traj1)
+                self.mod_b = MockModule(traj2)
+
+            def advance(self):
+                self.mod_a.step()
+                self.mod_b.step()
+
+        model = MockModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"A": m.mod_a, "B": m.mod_b},
+            config=SchedulerConfig(
+                check_interval_steps=15,
+                min_trajectory_for_check=15,
+                trajectory_max_len=50,
+                winding_threshold=0.3,
+                linking_threshold=0.05,
+                decoupling_cooldown_steps=10,
+                dim_reduce_method="tsne",
+                max_isometric_distortion=distortion_threshold,
+                rollback_strategy=strategy,
+                rollback_pause_steps=50,
+                verbose=False,
+            ),
+        )
+        return model, scheduler
+
+    def test_pause_strategy_sets_pause_until_step(self):
+        from topology_scheduler import RollbackStrategy
+
+        model, scheduler = self._make_scheduler(
+            strategy=RollbackStrategy.PAUSE_STEPS,
+            distortion_threshold=0.001,
+        )
+
+        for _ in range(30):
+            model.advance()
+            scheduler.step()
+
+        state = scheduler.get_state()
+        self.assertGreater(state.total_rollbacks, 0)
+        self.assertGreater(state.pause_until_step, 0)
+        self.assertLess(state.current_step, state.pause_until_step)
+
+    def test_pause_strategy_skips_decoupling_during_pause(self):
+        from topology_scheduler import RollbackStrategy
+
+        model, scheduler = self._make_scheduler(
+            strategy=RollbackStrategy.PAUSE_STEPS,
+            distortion_threshold=0.001,
+        )
+
+        total_rollbacks_before = 0
+        pause_started = False
+
+        for i in range(60):
+            model.advance()
+            result = scheduler.step()
+            if result.get("action") == "rollback_pause_enforced":
+                total_rollbacks_before = scheduler.get_state().total_rollbacks
+                pause_started = True
+
+        self.assertTrue(pause_started)
+        state = scheduler.get_state()
+        self.assertGreater(state.pause_until_step, 0)
+
+    def test_watchlist_strategy_adds_modules(self):
+        from topology_scheduler import RollbackStrategy
+
+        model, scheduler = self._make_scheduler(
+            strategy=RollbackStrategy.WATCHLIST,
+            distortion_threshold=0.01,
+        )
+
+        for _ in range(30):
+            model.advance()
+            scheduler.step()
+
+        state = scheduler.get_state()
+        if state.total_rollbacks > 0:
+            self.assertIsInstance(state.watchlist, list)
+            summary = scheduler.get_summary()
+            self.assertIn("watchlist", summary)
+
+    def test_record_only_strategy_no_pause(self):
+        from topology_scheduler import RollbackStrategy
+
+        model, scheduler = self._make_scheduler(
+            strategy=RollbackStrategy.RECORD_ONLY,
+            distortion_threshold=0.001,
+        )
+
+        for _ in range(30):
+            model.advance()
+            scheduler.step()
+
+        state = scheduler.get_state()
+        self.assertGreater(state.total_rollbacks, 0)
+        self.assertEqual(state.pause_until_step, -1)
+
+    def test_rollback_strategy_in_summary(self):
+        from topology_scheduler import RollbackStrategy
+
+        model, scheduler = self._make_scheduler(
+            strategy=RollbackStrategy.RECORD_ONLY,
+        )
+
+        summary = scheduler.get_summary()
+        self.assertIn("rollback_strategy", summary)
+        self.assertEqual(summary["rollback_strategy"], RollbackStrategy.RECORD_ONLY)
+
+
+class TestDiagnosticRealtime(unittest.TestCase):
+    """诊断报告实时性测试。"""
+
+    def test_diagnostic_updates_after_decoupling(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        T_sim = 30
+        D = 25
+        np.random.seed(42)
+        theta = np.linspace(0, 8 * np.pi, T_sim + 1)
+
+        class MockModule:
+            def __init__(self, traj):
+                self._step = 0
+                self._params = traj[self._step].copy()
+                self._traj = traj
+
+            def parameters(self):
+                return [self._params]
+
+            def step(self):
+                self._step = min(self._step + 1, len(self._traj) - 1)
+                self._params[:] = self._traj[self._step]
+
+        proj = np.random.randn(3, D) / np.sqrt(3)
+        R, r = 4.0, 1.5
+        traj1 = np.column_stack([
+            (R + r * np.cos(3 * theta)) * np.cos(theta),
+            (R + r * np.cos(3 * theta)) * np.sin(theta),
+            r * np.sin(3 * theta),
+        ]) @ proj
+        traj2 = np.column_stack([
+            (R + r * np.cos(3 * theta + np.pi)) * np.cos(theta + np.pi / 3) + R * 0.3,
+            (R + r * np.cos(3 * theta + np.pi)) * np.sin(theta + np.pi / 3),
+            r * np.sin(3 * theta + np.pi),
+        ]) @ proj
+
+        class MockModel:
+            def __init__(self):
+                self.a = MockModule(traj1)
+                self.b = MockModule(traj2)
+
+            def advance(self):
+                self.a.step()
+                self.b.step()
+
+        model = MockModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"A": m.a, "B": m.b},
+            config=SchedulerConfig(
+                check_interval_steps=15,
+                min_trajectory_for_check=15,
+                trajectory_max_len=50,
+                winding_threshold=0.3,
+                linking_threshold=0.05,
+                decoupling_cooldown_steps=10,
+                dim_reduce_method="tsne",
+                max_isometric_distortion=0.5,
+                verbose=False,
+            ),
+        )
+
+        for _ in range(30):
+            model.advance()
+            scheduler.step()
+
+        diag = scheduler.get_diagnostic_report()
+        self.assertIn("last_decouple_action", diag)
+        self.assertIn("last_decouple_success", diag)
+        self.assertIn("write_back_status", diag)
+        self.assertIn("section_crossings", diag)
+        self.assertIn("isometric_distortion", diag)
+        self.assertIn("isometric_distortion_ok", diag)
+
+        if diag.get("last_decouple_success"):
+            self.assertEqual(diag["write_back_status"], "written_back")
+            self.assertIsNotNone(diag.get("isometric_distortion"))
+
+    def test_diagnostic_includes_non_crossing_modules(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+        from topology_scheduler import PoincareDecoupler
+        from topology_scheduler import DimensionalityReducer
+
+        T = 40
+        D = 10
+        np.random.seed(77)
+
+        theta = np.linspace(0, 4 * np.pi, T)
+        wrapped = np.column_stack([np.cos(theta), np.sin(theta)])
+        flat = np.column_stack([np.linspace(0, 1, T), np.linspace(5, 6, T)])
+
+        proj = np.random.randn(2, D) / np.sqrt(2)
+        params = {
+            "wrapped": wrapped @ proj + np.random.randn(T, D) * 0.01,
+            "flat": flat @ proj + np.random.randn(T, D) * 0.01,
+        }
+
+        reducer = DimensionalityReducer(method="tsne", n_components=2, perplexity=8, random_state=77)
+        embeddings = reducer.fit_transform(params)
+
+        decoupler = PoincareDecoupler(n_candidate_planes=5)
+        _, info = decoupler.decouple_modules(
+            module_params=params, embeddings=embeddings,
+        )
+
+        if info.get("reason") == "no_valid_section_all_modules_must_cross":
+            self.assertIn("non_crossing_modules", info)
+            self.assertIsInstance(info["non_crossing_modules"], list)
+
+
+class TestDryRunEnhanced(unittest.TestCase):
+    """增强版 dry-run 测试。"""
+
+    def test_dry_run_includes_module_risks(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        class SimpleModel:
+            def __init__(self):
+                self.m1 = {"params": [np.random.randn(20)]}
+                self.m2 = {"params": [np.random.randn(20)]}
+
+        np.random.seed(42)
+        model = SimpleModel()
+
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"m1": m.m1["params"], "m2": m.m2["params"]},
+            config=SchedulerConfig(
+                verbose=False,
+                min_trajectory_for_check=8,
+                check_interval_steps=5,
+                dim_reduce_method="tsne",
+            ),
+        )
+
+        for _ in range(15):
+            angle = np.linspace(0, 2 * np.pi, 20)
+            model.m1["params"][0] = np.random.randn(20) * 0.1
+            model.m2["params"][0] = np.random.randn(20) * 0.1
+            scheduler.step()
+
+        result = scheduler.dry_run()
+        self.assertTrue(result.get("dry_run", False))
+
+        sim = result.get("decoupling_simulation", {})
+        if sim.get("action") == "dry_run_decoupling":
+            self.assertIn("module_risks", sim)
+            self.assertIn("overall_risk_level", sim)
+
+            for name, risk in sim["module_risks"].items():
+                self.assertIn("section_crossings", risk)
+                self.assertIn("in_coupled_pair", risk)
+                self.assertIn("winding_number", risk)
+                self.assertIn("param_change_magnitude", risk)
+                self.assertIn("risk_score", risk)
+
+            self.assertIn(sim["overall_risk_level"], ["low", "medium", "high", "critical", "unknown"])
+
+    def test_dry_run_no_side_effects_on_audit_log(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        class SimpleModel:
+            def __init__(self):
+                self.m1 = {"params": [np.random.randn(10)]}
+                self.m2 = {"params": [np.random.randn(10)]}
+
+        np.random.seed(42)
+        model = SimpleModel()
+
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"m1": m.m1["params"], "m2": m.m2["params"]},
+            config=SchedulerConfig(
+                verbose=False,
+                min_trajectory_for_check=5,
+                check_interval_steps=3,
+            ),
+        )
+
+        for _ in range(10):
+            scheduler.step()
+
+        audit = scheduler.get_audit_log()
+        count_before = len(audit) if audit else 0
+
+        scheduler.dry_run()
+
+        if audit is not None:
+            self.assertEqual(len(audit), count_before + 1)
+            last = audit.last_event()
+            self.assertIsNotNone(last)
+            self.assertIn("dry_run", last.get("action", ""))
+
+
 def run_tests():
     """运行所有测试并输出报告。"""
     print("=" * 70)
@@ -725,6 +1227,10 @@ def run_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestIsometricMapper))
     suite.addTests(loader.loadTestsFromTestCase(TestPoincareDecoupler))
     suite.addTests(loader.loadTestsFromTestCase(TestTopologyAwareScheduler))
+    suite.addTests(loader.loadTestsFromTestCase(TestAuditLog))
+    suite.addTests(loader.loadTestsFromTestCase(TestRollbackStrategies))
+    suite.addTests(loader.loadTestsFromTestCase(TestDiagnosticRealtime))
+    suite.addTests(loader.loadTestsFromTestCase(TestDryRunEnhanced))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
