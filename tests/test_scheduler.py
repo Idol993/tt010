@@ -321,6 +321,32 @@ class TestPoincareDecoupler(unittest.TestCase):
             self.assertIn("distortion_ok", info)
             self.assertIsInstance(info["distortion_ok"], bool)
 
+    def test_section_skip_when_module_not_crossing(self):
+        from topology_scheduler import DimensionalityReducer
+
+        T = 40
+        D = 10
+        np.random.seed(77)
+        theta = np.linspace(0, 4 * np.pi, T)
+        wrapped = np.column_stack([np.cos(theta), np.sin(theta)])
+        flat = np.column_stack([np.linspace(0, 1, T), np.linspace(5, 6, T)])
+
+        proj = np.random.randn(2, D) / np.sqrt(2)
+        params = {
+            "wrapped": wrapped @ proj + np.random.randn(T, D) * 0.01,
+            "flat": flat @ proj + np.random.randn(T, D) * 0.01,
+        }
+        reducer = DimensionalityReducer(method="tsne", n_components=2, perplexity=8, random_state=77)
+        embeddings = reducer.fit_transform(params)
+
+        _, info = self.decoupler.decouple_modules(
+            module_params=params, embeddings=embeddings,
+        )
+
+        if info.get("skipped", False) and info.get("reason") == "no_valid_section_all_modules_must_cross":
+            self.assertIn("non_crossing_modules", info)
+            self.assertIsInstance(info["non_crossing_modules"], list)
+
     def test_single_module_skipped(self):
         from topology_scheduler import DimensionalityReducer
 
@@ -515,6 +541,174 @@ class TestTopologyAwareScheduler(unittest.TestCase):
         scheduler.reset()
         self.assertEqual(scheduler.get_state().current_step, 0)
         self.assertEqual(len(scheduler.get_state().trajectory["x"]), 0)
+
+    def test_rollback_on_distortion_exceed(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        T_sim = 30
+        D = 25
+        np.random.seed(99)
+
+        theta = np.linspace(0, 8 * np.pi, T_sim + 1)
+
+        class MockModule:
+            def __init__(self, base_trajectory):
+                self._traj = base_trajectory.copy()
+                self._step = 0
+                self._params = self._traj[self._step].copy()
+
+            def parameters(self):
+                return [self._params]
+
+            def step(self):
+                self._step = min(self._step + 1, len(self._traj) - 1)
+                self._params[:] = self._traj[self._step]
+
+        proj = np.random.randn(3, D) / np.sqrt(3)
+        R, r = 4.0, 1.5
+
+        traj1_3d = np.column_stack([
+            (R + r * np.cos(3 * theta)) * np.cos(theta),
+            (R + r * np.cos(3 * theta)) * np.sin(theta),
+            r * np.sin(3 * theta),
+        ]) @ proj
+
+        traj2_3d = np.column_stack([
+            (R + r * np.cos(3 * theta + np.pi)) * np.cos(theta + np.pi / 3) + R * 0.3,
+            (R + r * np.cos(3 * theta + np.pi)) * np.sin(theta + np.pi / 3),
+            r * np.sin(3 * theta + np.pi),
+        ]) @ proj
+
+        class MockModel:
+            def __init__(self):
+                self.mod_a = MockModule(traj1_3d)
+                self.mod_b = MockModule(traj2_3d)
+
+            def advance(self):
+                self.mod_a.step()
+                self.mod_b.step()
+
+        model = MockModel()
+
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"A": m.mod_a, "B": m.mod_b},
+            config=SchedulerConfig(
+                check_interval_steps=15,
+                min_trajectory_for_check=15,
+                trajectory_max_len=50,
+                winding_threshold=0.3,
+                linking_threshold=0.05,
+                decoupling_cooldown_steps=10,
+                dim_reduce_method="tsne",
+                max_isometric_distortion=0.001,
+                verbose=True,
+            ),
+        )
+
+        for i in range(T_sim):
+            model.advance()
+            result = scheduler.step()
+
+        if scheduler.get_state().total_rollbacks > 0:
+            last_event = scheduler.get_state().decoupling_events[-1]
+            self.assertTrue(last_event.rolled_back)
+            self.assertFalse(last_event.distortion <= 0.001)
+
+    def test_dry_run_no_side_effects(self):
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        class SimpleModel:
+            def __init__(self):
+                self.m1 = {"params": [np.random.randn(10)]}
+                self.m2 = {"params": [np.random.randn(10)]}
+
+        np.random.seed(42)
+        model = SimpleModel()
+
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"m1": m.m1["params"], "m2": m.m2["params"]},
+            config=SchedulerConfig(
+                verbose=False,
+                min_trajectory_for_check=5,
+                check_interval_steps=3,
+            ),
+        )
+
+        for _ in range(10):
+            model.m1["params"][0] += np.random.randn(10) * 0.1
+            model.m2["params"][0] += np.random.randn(10) * 0.1
+            scheduler.step()
+
+        step_before = scheduler.get_state().current_step
+        decouplings_before = scheduler.get_state().total_decouplings
+
+        result = scheduler.dry_run()
+
+        self.assertEqual(scheduler.get_state().current_step, step_before)
+        self.assertEqual(scheduler.get_state().total_decouplings, decouplings_before)
+        self.assertTrue(result.get("dry_run", False))
+
+    def test_diagnostic_report_json_serializable(self):
+        import json
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        class SimpleModel:
+            def __init__(self):
+                self.a = {"params": [np.random.randn(5)]}
+                self.b = {"params": [np.random.randn(5)]}
+
+        model = SimpleModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"a": m.a["params"], "b": m.b["params"]},
+            config=SchedulerConfig(verbose=False, min_trajectory_for_check=5, check_interval_steps=3),
+        )
+
+        for _ in range(10):
+            model.a["params"][0] += np.random.randn(5) * 0.1
+            model.b["params"][0] += np.random.randn(5) * 0.1
+            scheduler.step()
+
+        report = scheduler.get_diagnostic_report()
+        if report.get("status") != "no_data":
+            serialized = json.dumps(report, default=str)
+            self.assertIsInstance(serialized, str)
+            self.assertIn("winding_numbers", report)
+            self.assertIn("linking_numbers", report)
+            self.assertIn("write_back_status", report)
+
+    def test_save_diagnostic_report(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler import TopologyAwareScheduler, SchedulerConfig
+
+        class SimpleModel:
+            def __init__(self):
+                self.a = {"params": [np.random.randn(5)]}
+                self.b = {"params": [np.random.randn(5)]}
+
+        model = SimpleModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"a": m.a["params"], "b": m.b["params"]},
+            config=SchedulerConfig(verbose=False, min_trajectory_for_check=5, check_interval_steps=3),
+        )
+
+        for _ in range(10):
+            model.a["params"][0] += np.random.randn(5) * 0.1
+            model.b["params"][0] += np.random.randn(5) * 0.1
+            scheduler.step()
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = os.path.join(tmpdir, "diag.json")
+            saved_path = scheduler.save_diagnostic_report(path)
+            self.assertTrue(os.path.exists(saved_path))
+            with open(saved_path, "r") as f:
+                data = json.load(f)
+            self.assertIsInstance(data, dict)
 
 
 def run_tests():

@@ -37,6 +37,7 @@ class PoincareDecoupler:
         self._section_normal: Optional[np.ndarray] = None
         self._section_offset: float = 0.0
         self._module_params_map: Dict[str, Dict] = {}
+        self._last_non_crossing_modules: List[str] = []
 
     def decouple_modules(
         self,
@@ -80,8 +81,21 @@ class PoincareDecoupler:
         all_same_dim = len(set(module_dims.values())) == 1
 
         self._section_normal, self._section_offset = self._find_optimal_section(
-            embeddings, all_names
+            embeddings, all_names, require_all_cross=True
         )
+
+        if self._section_normal is None:
+            non_crossing = list(self._last_non_crossing_modules)
+            return dict(module_params), {
+                "skipped": True,
+                "reason": "no_valid_section_all_modules_must_cross",
+                "non_crossing_modules": non_crossing,
+                "message": (
+                    f"Cannot find a Poincaré section where all modules cross. "
+                    f"Modules that never cross the best candidate section: {non_crossing}. "
+                    f"Skipping decoupling to avoid invalid reparametrization."
+                ),
+            }
 
         section_coords = self._project_to_section_coordinates(
             embeddings, all_names, self._section_normal, self._section_offset
@@ -160,6 +174,7 @@ class PoincareDecoupler:
         self,
         embeddings: Dict[str, np.ndarray],
         module_names: List[str],
+        require_all_cross: bool = True,
     ) -> Tuple[np.ndarray, float]:
         """
         寻找最优的庞加莱截面超平面。
@@ -167,6 +182,9 @@ class PoincareDecoupler:
         优化目标：找到法向量n和偏移量b，使得超平面 f(x) = n·x + b = 0
         能够最大化不同模块轨迹的截面穿越时间差异，
         从而在截面坐标系中将它们分离开。
+
+        当 require_all_cross=True 时，只返回每个参与模块都真实穿过
+        的截面；如果不存在这样的截面，返回 None 表示无有效截面。
 
         候选截面生成策略：
         1. PCA主成分方向（捕捉最大方差方向）
@@ -223,8 +241,46 @@ class PoincareDecoupler:
             offset = -np.median(all_points[:, 0])
             return normal, offset
 
+        if require_all_cross:
+            valid_indices = []
+            for idx, (normal, offset) in enumerate(candidates):
+                crossings = self._count_crossings_for_section(
+                    embeddings, module_names, normal, offset
+                )
+                if all(crossings[n] > 0 for n in module_names):
+                    valid_indices.append(idx)
+
+            if not valid_indices:
+                best_overall_idx = int(np.argmax(scores))
+                best_normal, best_offset = candidates[best_overall_idx]
+                crossings = self._count_crossings_for_section(
+                    embeddings, module_names, best_normal, best_offset
+                )
+                non_crossing = [n for n in module_names if crossings[n] == 0]
+                self._last_non_crossing_modules = non_crossing
+                return None, 0.0
+
+            best_valid_idx = max(valid_indices, key=lambda i: scores[i])
+            return candidates[best_valid_idx]
+
         best_idx = int(np.argmax(scores))
         return candidates[best_idx]
+
+    def _count_crossings_for_section(
+        self,
+        embeddings: Dict[str, np.ndarray],
+        module_names: List[str],
+        normal: np.ndarray,
+        offset: float,
+    ) -> Dict[str, int]:
+        """统计各模块对给定截面的穿越次数。"""
+        counts = {}
+        for name in module_names:
+            emb = embeddings[name]
+            f_vals = emb @ normal + offset
+            crossings = self._find_crossing_times(f_vals)
+            counts[name] = len(crossings)
+        return counts
 
     def _generate_offsets(
         self,
