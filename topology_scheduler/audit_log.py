@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 import json
 import os
+from collections import defaultdict
 from typing import Dict, List, Optional, Any, Callable
 
 
@@ -363,18 +364,79 @@ class TopologyAuditLog:
         default: Optional[Callable[[Any], Any]] = None,
         step_min: Optional[int] = None,
         step_max: Optional[int] = None,
+        include_summary: bool = False,
+        high_risk_threshold: Optional[float] = None,
+        summary_position: str = "header",  # "header" / "footer" / "both"
     ) -> str:
         """
-        导出为 JSONL 文件（每行一条事件，不附加汇总）。
-        如希望汇总请用 export_json(include_summary=True) 或单独调用
-        range_summary() / timeline()。
+        导出为 JSONL 文件（每行一条 JSON）。
+
+        Args:
+            path: 输出文件路径
+            default: JSON 序列化 fallback 函数
+            step_min / step_max: 仅导出该 step 范围（含两端）；汇总也只基于该范围
+            include_summary: 是否附加范围汇总行（metadata/summary 行，可被流式工具直接识别）
+            high_risk_threshold: 汇总用的高风险纠缠阈值
+            summary_position: 汇总行位置
+                - "header"（默认）：开头两行 __metadata__ + __range_summary__
+                - "footer"：结尾两行 __range_summary__ + __metadata__
+                - "both"：头尾都有
+            汇总行用 `{"_kind": "__metadata__"}` / `{"_kind": "__range_summary__"}` 标记，
+            便于下游工具跳过/识别。
         """
         os.makedirs(os.path.dirname(path) if os.path.dirname(path) else ".", exist_ok=True)
         events = self.filter(step_min=step_min, step_max=step_max)
+
+        # 范围汇总（仅基于该范围内事件）
+        range_summary_data: Optional[Dict[str, Any]] = None
+        metadata_row: Optional[Dict[str, Any]] = None
+        if include_summary:
+            range_summary_data = self.range_summary(
+                step_min=step_min, step_max=step_max,
+                high_risk_threshold=high_risk_threshold,
+            )
+            # 基于该范围的快照
+            filtered_snapshots = {
+                str(k): v for k, v in self._snapshots.items()
+                if (step_min is None or k >= step_min)
+                and (step_max is None or k <= step_max)
+            }
+            metadata_row = {
+                "_kind": "__metadata__",
+                "generated_at": time.time(),
+                "step_min": step_min,
+                "step_max": step_max,
+                "event_count": len(events),
+                "snapshot_steps": sorted(
+                    int(k) for k in filtered_snapshots.keys()
+                ),
+                "snapshot_count": len(filtered_snapshots),
+            }
+            summary_row = {
+                "_kind": "__range_summary__",
+                **range_summary_data,
+            }
+            header_rows = []
+            footer_rows = []
+            if summary_position in ("header", "both"):
+                header_rows.append(metadata_row)
+                header_rows.append(summary_row)
+            if summary_position in ("footer", "both"):
+                footer_rows.append(summary_row)
+                footer_rows.append(metadata_row)
+        else:
+            header_rows = []
+            footer_rows = []
+
         with open(path, "w", encoding="utf-8") as f:
+            for row in header_rows:
+                f.write(json.dumps(row, ensure_ascii=False, default=default) + "\n")
             for event in events:
-                line = json.dumps(event, ensure_ascii=False, default=default)
-                f.write(line + "\n")
+                f.write(
+                    json.dumps(event, ensure_ascii=False, default=default) + "\n"
+                )
+            for row in footer_rows:
+                f.write(json.dumps(row, ensure_ascii=False, default=default) + "\n")
         return path
 
     def append_jsonl(
@@ -398,9 +460,16 @@ class TopologyAuditLog:
         step_b: int,
     ) -> Dict[str, Any]:
         """
-        对比两个已保存的诊断快照：
-        - 缠绕变化、互缠绕变化、截面穿越变化、回滚次数变化
-        - 如果纠缠持续升高但一直没有写回成功，给出复盘结论
+        对比两个已保存的诊断快照。
+
+        修复：total_decouplings_so_far 本身就计的是成功写回数（不含回滚），
+        因此 commits_delta 直接用 total_decouplings_so_far 的差即可，
+        不再做 (decouplings - rollbacks) 这种会产生负数的错误运算。
+
+        增强：
+        - 按模块列出 环绕数变化 / 互缠绕变化 / 观察名单变化 / 参与暂停次数 / 写回成功次数
+        - 主要卡住模块排名（回滚多但写回少的模块）
+        - 明确给出"调度器是否偏保守"的结论
         """
         snap_a = self._snapshots.get(step_a)
         snap_b = self._snapshots.get(step_b)
@@ -423,26 +492,34 @@ class TopologyAuditLog:
             except (TypeError, ValueError):
                 return None
 
-        # 全局纠缠
+        # ── 全局纠缠 ──
         ent_delta = _sub(d_a.get("global_entanglement"), d_b.get("global_entanglement"))
 
-        # 各模块环绕数变化
+        # ── 模块级：环绕数变化 ──
         wind_a = d_a.get("winding_numbers") or {}
         wind_b = d_b.get("winding_numbers") or {}
-        all_wind_keys = set(wind_a.keys()) | set(wind_b.keys())
+        all_module_keys = set(wind_a.keys()) | set(wind_b.keys())
         winding_deltas = {
-            k: _sub(wind_a.get(k), wind_b.get(k)) for k in all_wind_keys
+            k: _sub(wind_a.get(k), wind_b.get(k)) for k in all_module_keys
         }
 
-        # 互缠绕变化
+        # ── 模块级：互缠绕变化（把 pair 级的拆到每个模块上累加）──
         link_a = d_a.get("linking_numbers") or {}
         link_b = d_b.get("linking_numbers") or {}
         all_link_keys = set(link_a.keys()) | set(link_b.keys())
-        linking_deltas = {
+        linking_pair_deltas = {
             k: _sub(link_a.get(k), link_b.get(k)) for k in all_link_keys
         }
+        per_module_linking_delta: Dict[str, float] = defaultdict(float)
+        for pair_key, d_val in linking_pair_deltas.items():
+            if d_val is None:
+                continue
+            parts = pair_key.replace(" ", "").split("-")
+            for part in parts:
+                if part:
+                    per_module_linking_delta[part] += float(d_val)
 
-        # 截面穿越变化（取最近一次脱耦时记录的值）
+        # ── 模块级：截面穿越变化 ──
         cross_a = d_a.get("section_crossings") or {}
         cross_b = d_b.get("section_crossings") or {}
         all_cross_keys = set(cross_a.keys()) | set(cross_b.keys())
@@ -451,54 +528,180 @@ class TopologyAuditLog:
             for k in all_cross_keys
         }
 
-        # 回滚次数变化
+        # ── 全局：回滚 & 写回（修复写回计数 bug）──
         roll_a = int(d_a.get("total_rollbacks_so_far") or 0)
         roll_b = int(d_b.get("total_rollbacks_so_far") or 0)
-        success_a = int(d_a.get("total_decouplings_so_far") or 0)
-        success_b = int(d_b.get("total_decouplings_so_far") or 0)
-        # 注意：total_decouplings_so_far 在当前实现里是累计脱耦尝试（含回滚）
-        # 因此用 (total_decouplings - total_rollbacks) 估算写回成功数
-        commit_a = success_a - roll_a
-        commit_b = success_b - roll_b
+        roll_delta = roll_b - roll_a
+        # total_decouplings_so_far = 成功写回数（不含回滚）
+        commit_a = int(d_a.get("total_decouplings_so_far") or 0)
+        commit_b = int(d_b.get("total_decouplings_so_far") or 0)
+        commit_delta = commit_b - commit_a
+        # 防负数（用户配置重置等极端情况）
+        roll_delta = max(roll_delta, 0)
+        commit_delta = max(commit_delta, 0)
+        attempts_delta = roll_delta + commit_delta
 
-        # 复盘结论
-        conclusion_lines = []
+        # ── 观察名单变化 ──
+        wl_a = set(d_a.get("current_watchlist") or [])
+        wl_b = set(d_b.get("current_watchlist") or [])
+        watchlist_added = sorted(wl_b - wl_a)
+        watchlist_removed = sorted(wl_a - wl_b)
+        watchlist_still = sorted(wl_a & wl_b)
+
+        # ── 利用审计日志：模块级回滚 / 写回 / 暂停次数（step_a < step <= step_b）──
+        events_in_range = self.filter(step_min=step_a, step_max=step_b)
+        per_module_rollbacks: Dict[str, int] = defaultdict(int)
+        per_module_commits: Dict[str, int] = defaultdict(int)
+        per_module_pauses: Dict[str, int] = defaultdict(int)
+
+        for e in events_in_range:
+            mods = e.get("modules") or []
+            act = e["action"]
+            if act == "decoupling_rolled_back":
+                for m in mods:
+                    per_module_rollbacks[m] += 1
+            elif act == "decoupling_performed":
+                for m in mods:
+                    per_module_commits[m] += 1
+            elif act in ("rollback_pause_enforced", "decoupling_paused"):
+                for m in mods:
+                    per_module_pauses[m] += 1
+
+        # ── 模块级汇总表 ──
+        all_modules_sorted = sorted(all_module_keys)
+        per_module_breakdown: Dict[str, Dict[str, Any]] = {}
+        for m in all_modules_sorted:
+            per_module_breakdown[m] = {
+                "winding_delta": winding_deltas.get(m),
+                "linking_delta_sum": float(per_module_linking_delta.get(m, 0.0)),
+                "crossing_delta": int(crossing_deltas.get(m, 0)),
+                "rollbacks_in_range": int(per_module_rollbacks.get(m, 0)),
+                "commits_in_range": int(per_module_commits.get(m, 0)),
+                "pauses_in_range": int(per_module_pauses.get(m, 0)),
+                "watchlist_status": (
+                    "still_watched" if m in watchlist_still
+                    else "added" if m in watchlist_added
+                    else "removed" if m in watchlist_removed
+                    else "never_watched"
+                ),
+                "commit_rate": (
+                    round(
+                        per_module_commits.get(m, 0)
+                        / max(
+                            per_module_commits.get(m, 0)
+                            + per_module_rollbacks.get(m, 0),
+                            1,
+                        ),
+                        3,
+                    )
+                ),
+            }
+
+        # ── 卡住模块排名：回滚多且写回少的模块 ──
+        stuck_score = [
+            (m, per_module_rollbacks.get(m, 0) - per_module_commits.get(m, 0))
+            for m in all_modules_sorted
+        ]
+        stuck_score.sort(key=lambda x: -x[1])
+        top_stuck_modules = [
+            {"module": m, "stuck_score": s,
+             "rollbacks": int(per_module_rollbacks.get(m, 0)),
+             "commits": int(per_module_commits.get(m, 0))}
+            for m, s in stuck_score if s > 0
+        ]
+
+        # ── 复盘结论 ──
+        conclusion_lines: List[str] = []
+        conservative_flag = False
+
         if ent_delta is not None:
-            if ent_delta > 0 and (commit_b - commit_a) == 0:
+            if ent_delta > 0 and commit_delta == 0 and roll_delta > 0:
+                conservative_flag = True
                 conclusion_lines.append(
-                    f"[ALERT] step {step_a} → {step_b} 纠缠指数上升 {ent_delta:.4f}，"
-                    f"但没有任何一次成功写回。可能阈值过严或脱耦失败率过高。"
+                    f"[ALERT/CONSERVATIVE] step {step_a} → {step_b} 纠缠指数上升 "
+                    f"{ent_delta:.4f}，期间 {roll_delta} 次回滚但 0 次成功写回。"
+                    f" 调度器明显偏保守——阈值可能过严或保距映射失败率过高。"
                 )
-            elif ent_delta < 0 and (commit_b - commit_a) > 0:
+            elif ent_delta < 0 and commit_delta > 0:
                 conclusion_lines.append(
                     f"[OK] step {step_a} → {step_b} 纠缠指数下降 {abs(ent_delta):.4f}，"
-                    f"伴随 {commit_b - commit_a} 次成功写回，调度器有效。"
+                    f"伴随 {commit_delta} 次成功写回，调度器有效。"
                 )
-            elif ent_delta > 0 and (commit_b - commit_a) > 0:
+            elif ent_delta > 0 and commit_delta > 0:
                 conclusion_lines.append(
-                    f"[WARN] 纠缠上升 {ent_delta:.4f} 但仍有 {commit_b - commit_a} 次写回。"
-                    f"可能训练本身正在进入高缠阶段，可考虑降低阈值或增加频率。"
+                    f"[WARN] 纠缠上升 {ent_delta:.4f} 但仍有 {commit_delta} 次写回。"
+                    f" 可能训练本身正在进入高缠阶段，可考虑降低阈值或增加频率。"
+                )
+            elif ent_delta <= 0 and commit_delta == 0 and roll_delta == 0:
+                conclusion_lines.append(
+                    f"[INFO] 纠缠变化 {ent_delta:+.4f}，期间既无回滚也无写回，"
+                    f"调度器处于空闲或 cooldown 状态。"
                 )
 
-        if (roll_b - roll_a) >= 3 and (commit_b - commit_a) == 0:
+        if roll_delta >= 3 and commit_delta == 0:
+            conservative_flag = True
+            top3 = [f"{x['module']}(rb={x['rollbacks']})" for x in top_stuck_modules[:3]]
+            top3_str = ", ".join(top3) if top3 else "(无)"
             conclusion_lines.append(
-                f"[ALERT] 期间触发 {roll_b - roll_a} 次回滚但 0 次写回，"
-                f"建议人工介入检查保距映射配置或模型稳定性。"
+                f"[ALERT] 期间触发 {roll_delta} 次回滚但 0 次写回，"
+                f"主要卡住模块：{top3_str}。建议人工介入。"
             )
+
+        if commit_delta > 0 and roll_delta > commit_delta * 2:
+            conservative_flag = True
+            fail_rate = roll_delta / max(attempts_delta, 1)
+            conclusion_lines.append(
+                f"[WARN/CONSERVATIVE] 失败率 = {fail_rate:.0%} "
+                f"（{roll_delta} 回滚 / {attempts_delta} 总尝试），"
+                f"写回数偏低。建议适当放宽保距阈值或改进保距映射。"
+            )
+
+        if watchlist_added and not top_stuck_modules:
+            conclusion_lines.append(
+                f"[INFO] 观察名单新增 {len(watchlist_added)} 个模块：{watchlist_added}。"
+            )
+
+        verdict = None
+        if conservative_flag:
+            verdict = "conservative"
+        elif commit_delta > 0 and (ent_delta is not None and ent_delta < 0):
+            verdict = "effective"
+        else:
+            verdict = "neutral"
 
         return {
             "step_a": step_a,
             "step_b": step_b,
+            "verdict": verdict,  # conservative / effective / neutral
+            "conservative_flag": conservative_flag,
             "global_entanglement": {
                 "before": d_a.get("global_entanglement"),
                 "after": d_b.get("global_entanglement"),
                 "delta": ent_delta,
             },
+            "global_counts": {
+                "rollbacks_before": roll_a,
+                "rollbacks_after": roll_b,
+                "rollbacks_delta": roll_delta,
+                # total_decouplings_so_far = 成功写回数（已修复负数 bug）
+                "commits_before": commit_a,
+                "commits_after": commit_b,
+                "commits_delta": commit_delta,
+                "attempts_delta": attempts_delta,
+            },
             "winding_deltas": winding_deltas,
-            "linking_deltas": linking_deltas,
+            "linking_pair_deltas": linking_pair_deltas,
+            "per_module_linking_delta_sum": dict(per_module_linking_delta),
             "crossing_deltas": crossing_deltas,
-            "rollbacks_delta": roll_b - roll_a,
-            "commits_delta": commit_b - commit_a,
+            "watchlist": {
+                "before": sorted(wl_a),
+                "after": sorted(wl_b),
+                "added": watchlist_added,
+                "removed": watchlist_removed,
+                "still_watched": watchlist_still,
+            },
+            "per_module_breakdown": per_module_breakdown,
+            "top_stuck_modules": top_stuck_modules,
             "conclusions": conclusion_lines,
         }
 

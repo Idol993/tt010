@@ -1609,7 +1609,9 @@ class TestSnapshotComparison(unittest.TestCase):
             "linking_numbers": {"A-B": 0.2},
             "section_crossings": {"A": 3, "B": 3},
             "total_rollbacks_so_far": 0,
-            "total_decouplings_so_far": 0,
+            # total_decouplings_so_far = 成功写回数（不含回滚）
+            "total_decouplings_so_far": 2,
+            "current_watchlist": [],
         }
         d_b = {
             "step": 500,
@@ -1618,24 +1620,62 @@ class TestSnapshotComparison(unittest.TestCase):
             "linking_numbers": {"A-B": 0.8},
             "section_crossings": {"A": 7, "B": 8},
             "total_rollbacks_so_far": 3,
-            "total_decouplings_so_far": 3,
+            # 没有新的成功写回，所以 total_decouplings_so_far 还是 2
+            "total_decouplings_so_far": 2,
+            "current_watchlist": ["A"],
         }
         log.snapshot(100, d_a)
         log.snapshot(500, d_b)
+
+        # 手工加审计事件，让模块级统计生效
+        log.record("decoupling_rolled_back", step=150, modules=["A"],
+                   data={"distortion": 0.05})
+        log.record("decoupling_rolled_back", step=200, modules=["A", "B"],
+                   data={"distortion": 0.06})
+        log.record("decoupling_rolled_back", step=300, modules=["B"],
+                   data={"distortion": 0.04})
 
         cmp = log.compare_snapshots(100, 500)
         self.assertNotIn("error", cmp)
         self.assertEqual(cmp["step_a"], 100)
         self.assertEqual(cmp["step_b"], 500)
+        self.assertIn("verdict", cmp)
+        self.assertIn("conservative_flag", cmp)
         self.assertIn("global_entanglement", cmp)
         self.assertIsNotNone(cmp["global_entanglement"]["delta"])
         self.assertGreater(cmp["global_entanglement"]["delta"], 0)
+
         self.assertIn("winding_deltas", cmp)
-        self.assertIn("linking_deltas", cmp)
+        self.assertIn("linking_pair_deltas", cmp)   # 新字段
         self.assertIn("crossing_deltas", cmp)
-        self.assertEqual(cmp["rollbacks_delta"], 3)
-        self.assertEqual(cmp["commits_delta"], 0)
+
+        # 核心：写回次数不能为负数（修过的 bug）
+        gc = cmp["global_counts"]
+        self.assertGreaterEqual(gc["commits_delta"], 0,
+                                "commits_delta 不能为负数（修过的 bug）")
+        self.assertEqual(gc["rollbacks_delta"], 3)
+        self.assertEqual(gc["commits_delta"], 0)   # 2 - 2 = 0
+
+        self.assertIn("watchlist", cmp)
+        self.assertEqual(cmp["watchlist"]["added"], ["A"])
+
+        self.assertIn("per_module_breakdown", cmp)
+        self.assertIn("A", cmp["per_module_breakdown"])
+        m_A = cmp["per_module_breakdown"]["A"]
+        self.assertIn("winding_delta", m_A)
+        self.assertIn("rollbacks_in_range", m_A)
+        self.assertIn("commits_in_range", m_A)
+        self.assertIn("pauses_in_range", m_A)
+        self.assertIn("commit_rate", m_A)
+        self.assertGreaterEqual(m_A["rollbacks_in_range"], 2)
+
+        self.assertIn("top_stuck_modules", cmp)
+        self.assertGreaterEqual(len(cmp["top_stuck_modules"]), 1)
+
+        # 纠缠上升 + 3 次回滚 + 0 次写回 → conservative
         self.assertGreaterEqual(len(cmp["conclusions"]), 1)
+        self.assertTrue(cmp["conservative_flag"])
+        self.assertEqual(cmp["verdict"], "conservative")
 
     def test_scheduler_public_compare_api(self):
         from topology_scheduler import (
@@ -1683,6 +1723,212 @@ class TestSnapshotComparison(unittest.TestCase):
         self.assertEqual(cmp["error"], "snapshot_not_found")
 
 
+class TestJsonlWithSummary(unittest.TestCase):
+    """测试 export_jsonl 带汇总行。"""
+
+    def test_jsonl_header_has_metadata_and_summary(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler.audit_log import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10, modules=["A"],
+                   data={"global_entanglement": 1.0})
+        log.record("decoupling_rolled_back", step=10, modules=["A"],
+                   data={"distortion": 0.05, "threshold": 0.03})
+        log.record("topology_check", step=20, modules=["A"],
+                   data={"global_entanglement": 1.8})
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "audit.jsonl")
+            log.export_jsonl(p, include_summary=True, summary_position="header")
+
+            with open(p, "r", encoding="utf-8") as f:
+                lines = [json.loads(l) for l in f if l.strip()]
+
+            # 头两行应该是 __metadata__ + __range_summary__
+            self.assertEqual(lines[0].get("_kind"), "__metadata__")
+            self.assertEqual(lines[1].get("_kind"), "__range_summary__")
+            self.assertEqual(lines[0]["event_count"], 3)
+            self.assertIn("peak_entanglement_event", lines[1])
+            # 剩下 3 行为事件
+            self.assertEqual(len(lines), 2 + 3)
+
+    def test_jsonl_footer_summary_and_range_filter(self):
+        import json
+        import tempfile
+        import os
+        from topology_scheduler.audit_log import TopologyAuditLog
+
+        log = TopologyAuditLog()
+        log.record("topology_check", step=10, modules=["A"],
+                   data={"global_entanglement": 1.0})
+        log.record("topology_check", step=50, modules=["A"],
+                   data={"global_entanglement": 2.5})
+        log.record("topology_check", step=100, modules=["A"],
+                   data={"global_entanglement": 1.2})
+
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, "audit.jsonl")
+            # 只导出 step 40~90（即只有 step 50 的那条）
+            log.export_jsonl(p, include_summary=True,
+                             summary_position="footer",
+                             step_min=40, step_max=90)
+
+            with open(p, "r", encoding="utf-8") as f:
+                lines = [json.loads(l) for l in f if l.strip()]
+
+            # 事件只有一条（step 50）
+            event_lines = [l for l in lines if "_kind" not in l]
+            self.assertEqual(len(event_lines), 1)
+            self.assertEqual(event_lines[0]["step"], 50)
+
+            # 汇总也应该只基于该范围
+            summary_line = [l for l in lines
+                            if l.get("_kind") == "__range_summary__"][0]
+            self.assertEqual(summary_line["step_range"], [50, 50])
+            self.assertEqual(summary_line["event_count"], 1)
+            self.assertEqual(
+                summary_line["peak_entanglement_event"]["step"], 50
+            )
+            # 结尾两行是 summary + metadata
+            self.assertEqual(lines[-2].get("_kind"), "__range_summary__")
+            self.assertEqual(lines[-1].get("_kind"), "__metadata__")
+
+
+class TestStrategySimulation(unittest.TestCase):
+    """测试 dry-run 策略模拟。"""
+
+    def test_simulate_strategies_output_structure(self):
+        from topology_scheduler import (
+            TopologyAwareScheduler, SchedulerConfig, RollbackStrategy,
+        )
+
+        class SimpleModel:
+            def __init__(self):
+                self.m1 = {"params": [np.random.randn(20)]}
+                self.m2 = {"params": [np.random.randn(20)]}
+
+        np.random.seed(42)
+        model = SimpleModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"m1": m.m1["params"], "m2": m.m2["params"]},
+            config=SchedulerConfig(
+                verbose=False,
+                min_trajectory_for_check=10,
+                check_interval_steps=10,
+                dim_reduce_method="tsne",
+                rollback_strategy=RollbackStrategy.ROLLBACK,
+            ),
+        )
+
+        for i in range(25):
+            t = i + 1
+            theta = 2 * np.pi * t / 12
+            model.m1["params"][0] = (
+                np.array([np.cos(theta), np.sin(theta)] * 10) * 0.5
+                + np.random.randn(20) * 0.02
+            )
+            model.m2["params"][0] = (
+                np.array([-np.sin(theta), np.cos(theta)] * 10) * 0.5
+                + np.random.randn(20) * 0.02
+            )
+            scheduler.step()
+
+        # 自定义 3 套候选
+        sim = scheduler.simulate_strategies(candidates=[
+            {"name": "strict_rollback", "max_isometric_distortion": 0.005,
+             "rollback_strategy": RollbackStrategy.ROLLBACK},
+            {"name": "lenient_watch", "max_isometric_distortion": 0.10,
+             "rollback_strategy": RollbackStrategy.WATCHLIST},
+            {"name": "balanced_per_module", "max_isometric_distortion": 0.03,
+             "enable_per_module_strategy": True,
+             "per_module_high_risk_threshold": 0.6,
+             "per_module_high_risk_strategy": RollbackStrategy.PAUSE_STEPS,
+             "per_module_low_risk_strategy": RollbackStrategy.WATCHLIST},
+        ], auto_generate=False)
+
+        self.assertIn("base_step", sim)
+        self.assertIn("base_metrics", sim)
+        self.assertIn("base_config", sim)
+        self.assertIn("recommended", sim)
+        self.assertIn("recommendation_reason", sim)
+        self.assertIn("ranked_candidates", sim)
+        self.assertEqual(len(sim["candidates"]), 3)
+        self.assertEqual(len(sim["ranked_candidates"]), 3)
+
+        for cand in sim["candidates"]:
+            self.assertIn("name", cand)
+            self.assertIn("distortion_threshold", cand)
+            self.assertIn("distortion_pass", cand)
+            self.assertIn("would_write_back", cand)
+            self.assertIn("n_would_commit", cand)
+            self.assertIn("n_would_watch", cand)
+            self.assertIn("n_would_pause", cand)
+            self.assertIn("n_would_rollback", cand)
+            self.assertIn("per_module_outcome", cand)
+            self.assertIn("overall_risk_level", cand)
+            self.assertIn("stability_score", cand)
+            self.assertIn("recommendation_reason", cand)
+
+            allowed = {"write_back", "watch", "pause", "rollback",
+                       "no_decoupling_needed"}
+            for m, out in cand["per_module_outcome"].items():
+                self.assertIn(out, allowed)
+
+        # 稳定性分必须在 [0, 1]
+        for cand in sim["candidates"]:
+            self.assertGreaterEqual(cand["stability_score"], 0.0)
+            self.assertLessEqual(cand["stability_score"], 1.0)
+
+        # 按稳定性分降序
+        scores = [c["stability_score"] for c in sim["ranked_candidates"]]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+
+        # 推荐 = ranked 第一个
+        self.assertIs(sim["recommended"], sim["ranked_candidates"][0])
+        self.assertTrue(len(sim["recommendation_reason"]) > 0)
+
+    def test_simulate_strategies_auto_generate(self):
+        from topology_scheduler import (
+            TopologyAwareScheduler, SchedulerConfig,
+        )
+
+        class SimpleModel:
+            def __init__(self):
+                self.m1 = {"params": [np.random.randn(15)]}
+                self.m2 = {"params": [np.random.randn(15)]}
+
+        np.random.seed(7)
+        model = SimpleModel()
+        scheduler = TopologyAwareScheduler(
+            model=model,
+            module_extractor=lambda m: {"m1": m.m1["params"], "m2": m.m2["params"]},
+            config=SchedulerConfig(
+                verbose=False,
+                min_trajectory_for_check=8,
+                check_interval_steps=8,
+                dim_reduce_method="tsne",
+            ),
+        )
+
+        for _ in range(18):
+            model.m1["params"][0] = np.random.randn(15) * 0.1
+            model.m2["params"][0] = np.random.randn(15) * 0.1
+            scheduler.step()
+
+        # auto_generate=True → 3 档阈值 × 4 种策略 = 12 套
+        sim = scheduler.simulate_strategies(auto_generate=True)
+        self.assertIn("candidates", sim)
+        self.assertEqual(len(sim["candidates"]), 12)
+        names = {c["name"] for c in sim["candidates"]}
+        for prefix in ("strict_", "balanced_", "lenient_"):
+            for suffix in ("rollback", "watch", "record", "pause"):
+                self.assertIn(f"{prefix}{suffix}", names)
+
+
 def run_tests():
     """运行所有测试并输出报告。"""
     print("=" * 70)
@@ -1705,6 +1951,8 @@ def run_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestRiskPlanSuggestions))
     suite.addTests(loader.loadTestsFromTestCase(TestPerModuleRollbackStrategy))
     suite.addTests(loader.loadTestsFromTestCase(TestSnapshotComparison))
+    suite.addTests(loader.loadTestsFromTestCase(TestJsonlWithSummary))
+    suite.addTests(loader.loadTestsFromTestCase(TestStrategySimulation))
 
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)

@@ -1622,6 +1622,392 @@ class TopologyAwareScheduler:
 
         return result
 
+    def simulate_strategies(
+        self,
+        candidates: Optional[List[Dict[str, Any]]] = None,
+        auto_generate: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        训练前风险预案：给定多组候选阈值/回滚策略，逐个模拟 dry-run
+        效果，对比后选出最稳的方案。
+
+        Args:
+            candidates: 候选方案列表，每个元素是一个 dict（会被视为
+                SchedulerConfig 的覆盖），例如：
+                [
+                  {"name": "strict",  "max_isometric_distortion": 0.02,
+                   "rollback_strategy": "ROLLBACK"},
+                  {"name": "balanced", "max_isometric_distortion": 0.03,
+                   "rollback_strategy": "WATCHLIST"},
+                  {"name": "lenient", "max_isometric_distortion": 0.05,
+                   "rollback_strategy": "RECORD_ONLY"},
+                ]
+                每个方案的"name"字段用于展示，其他字段作为 config 覆盖。
+            auto_generate: candidates 为 None 或空时是否自动生成
+                8 组默认候选（严/中/松 × 四种回滚策略的组合）。
+
+        Returns:
+            {
+              "base_step": int,
+              "base_metrics": {...},          # 当前轨迹的拓扑指标
+              "base_config": {...},           # 当前配置的快照
+              "candidates": [
+                {
+                  "name": str,
+                  "config_overrides": dict,
+                  "needs_decoupling": bool,
+                  "modules_at_risk": list,     # 参与互缠绕/高环绕的模块
+                  "coupled_pairs": list,
+                  "estimated_distortion": float | None,
+                  "distortion_threshold": float,
+                  "distortion_pass": bool,
+                  "would_write_back": bool,
+                  "n_would_commit": int,       # 会被写回的模块数
+                  "n_would_watch": int,        # 会进观察名单的模块数
+                  "n_would_pause": int,        # 会触发暂停的模块数
+                  "n_would_rollback": int,     # 会被回滚的模块数
+                  "per_module_outcome": { module:
+                      "write_back"|"watch"|"pause"|"rollback" },
+                  "overall_risk_level": "low|medium|high|critical",
+                  "stability_score": float,    # 综合稳定性分（越高越稳）
+                  "recommendation_reason": str,
+                }, ...
+              ],
+              "recommended": { ... },           # 综合最优方案
+              "recommendation_reason": str,
+            }
+
+        无副作用：对当前调度器状态、审计日志完全不修改。
+        """
+        from copy import deepcopy
+
+        if not self._has_sufficient_trajectory():
+            return {
+                "error": "insufficient_trajectory",
+                "required": self.config.min_trajectory_for_check,
+                "current": min(
+                    (len(t) for t in self.state.trajectory.values()), default=0
+                ),
+            }
+
+        # 1) 固定的轨迹与指标（所有方案共用同一次降维和拓扑度量，省时间）
+        trajectory_arrays = self._collect_trajectory_arrays()
+        embeddings = self.dim_reducer.fit_transform(trajectory_arrays)
+        metrics = self.topology_metrics.compute_all_metrics(embeddings)
+        base_metrics = {
+            "global_entanglement": float(metrics["global_entanglement"]),
+            "winding_numbers": {k: float(v) for k, v in metrics["winding_numbers"].items()},
+            "linking_numbers": {
+                f"{a}-{b}": float(v)
+                for (a, b), v in metrics["linking_numbers"].items()
+            },
+            "needs_decoupling": bool(metrics["needs_decoupling"]),
+            "coupled_pairs": list(metrics["coupled_pairs"]),
+            "high_winding_modules": list(metrics["high_winding_modules"]),
+        }
+
+        # 2) 构造候选方案
+        if not candidates:
+            candidates = []
+        if (not candidates) and auto_generate:
+            # 严 / 中 / 松 保距阈值
+            threshold_levels = [
+                ("strict", 0.02),
+                ("balanced", 0.03),
+                ("lenient", 0.05),
+            ]
+            strategies = [
+                ("rollback", RollbackStrategy.ROLLBACK),
+                ("watch", RollbackStrategy.WATCHLIST),
+                ("record", RollbackStrategy.RECORD_ONLY),
+                ("pause", RollbackStrategy.PAUSE_STEPS),
+            ]
+            for label, thr in threshold_levels:
+                for sname, sval in strategies:
+                    candidates.append({
+                        "name": f"{label}_{sname}",
+                        "max_isometric_distortion": thr,
+                        "rollback_strategy": sval,
+                    })
+
+        # 3) 逐个模拟（复用一次脱耦计算，只改决策部分）
+        #    先一次性把脱耦 dry-run 模拟跑完，拿到 distortion / risk details
+        (base_decouple_result, section_crossings, info,
+         decoupled_arrays, module_risk_details, coupled_modules,
+         coupled_pairs) = (None, {}, {}, {}, {}, [], [])
+        needs = metrics["needs_decoupling"]
+        if needs:
+            # 用当前配置做一次 dry-run（不写日志），取出关键中间数据
+            # 为此我们直接调用 _perform_decoupling 但传入 dry_run=True；
+            # 这会写审计日志（因为里面有 _audit_log_record），我们记一下
+            # 写了几条再把它们弹出以保持无副作用。
+            audit = self.state.audit_log
+            n_events_before = len(audit) if audit else 0
+            base_decouple_result = self._perform_decoupling(
+                trajectory_arrays, embeddings, metrics, dry_run=True
+            )
+            # 弹出新增的 dry-run 审计记录，保持无副作用
+            if audit is not None:
+                while len(audit._events) > n_events_before:
+                    audit._events.pop()
+            section_crossings = base_decouple_result.get("section_crossings", {})
+            coupled_pairs = base_decouple_result.get("coupled_pairs", [])
+            coupled_modules = sorted(
+                {m for p in coupled_pairs for m in p}
+                | set(metrics.get("high_winding_modules", []))
+            )
+            module_risk_details = base_decouple_result.get("module_risks", {})
+            # info / decoupled_arrays 取不出也没关系，后面按 distortion 判断即可
+            info = {"section_intersections": section_crossings}
+            distortion_est = base_decouple_result.get("distortion")
+        else:
+            distortion_est = None
+
+        # 参与风险的模块 = 高环绕 + 互缠绕的
+        modules_at_risk = sorted(
+            set(metrics.get("high_winding_modules", []))
+            | {m for a, b in metrics.get("coupled_pairs", []) for m in (a, b)}
+        ) or sorted(trajectory_arrays.keys())
+
+        # 4) 对每个候选方案，基于同一组 distortion/模块风险 做决策
+        candidate_results: List[Dict[str, Any]] = []
+        for cand in candidates:
+            cand = dict(cand)
+            name = str(cand.pop("name", "unnamed"))
+            overrides = dict(cand)
+
+            # 构造候选 config（用当前 config 作为底，覆盖指定字段）
+            cand_max_dist = float(
+                overrides.get(
+                    "max_isometric_distortion",
+                    self.config.max_isometric_distortion,
+                )
+            )
+            cand_rb_strategy = overrides.get(
+                "rollback_strategy", self.config.rollback_strategy
+            )
+            cand_pause_steps = int(
+                overrides.get(
+                    "rollback_pause_steps", self.config.rollback_pause_steps
+                )
+            )
+            cand_buffer = float(
+                overrides.get(
+                    "watchlist_distortion_buffer",
+                    self.config.watchlist_distortion_buffer,
+                )
+            )
+            cand_per_mod = bool(
+                overrides.get(
+                    "enable_per_module_strategy",
+                    self.config.enable_per_module_strategy,
+                )
+            )
+            cand_high_thr = float(
+                overrides.get(
+                    "per_module_high_risk_threshold",
+                    self.config.per_module_high_risk_threshold,
+                )
+            )
+            cand_high_strat = overrides.get(
+                "per_module_high_risk_strategy",
+                self.config.per_module_high_risk_strategy,
+            )
+            cand_low_strat = overrides.get(
+                "per_module_low_risk_strategy",
+                self.config.per_module_low_risk_strategy,
+            )
+
+            dist_pass = (
+                distortion_est is not None and distortion_est <= cand_max_dist
+            )
+            would_write_back = needs and dist_pass
+
+            # 按模块分配结果
+            per_module_outcome: Dict[str, str] = {}
+            n_commit = n_watch = n_pause = n_roll = 0
+
+            if not needs:
+                # 不需要脱耦：所有模块都不进入脱耦流程
+                for m in modules_at_risk:
+                    per_module_outcome[m] = "no_decoupling_needed"
+            elif would_write_back:
+                for m in modules_at_risk:
+                    per_module_outcome[m] = "write_back"
+                    n_commit += 1
+            else:
+                # 需要脱耦但会被回滚：按候选策略分配
+                if cand_per_mod and len(modules_at_risk) > 1:
+                    for m in modules_at_risk:
+                        rs = float(
+                            module_risk_details.get(m, {}).get("risk_score", 0.0)
+                        )
+                        strat = (
+                            cand_high_strat
+                            if rs > cand_high_thr else cand_low_strat
+                        )
+                        out = self._strategy_to_outcome_label(strat)
+                        per_module_outcome[m] = out
+                        if out == "write_back":
+                            n_commit += 1
+                        elif out == "watch":
+                            n_watch += 1
+                        elif out == "pause":
+                            n_pause += 1
+                        else:
+                            n_roll += 1
+                else:
+                    out = self._strategy_to_outcome_label(cand_rb_strategy)
+                    for m in modules_at_risk:
+                        per_module_outcome[m] = out
+                        if out == "write_back":
+                            n_commit += 1
+                        elif out == "watch":
+                            n_watch += 1
+                        elif out == "pause":
+                            n_pause += 1
+                        else:
+                            n_roll += 1
+
+            # 风险等级（基于全局纠缠 + 写回/回滚比例）
+            ent = metrics["global_entanglement"]
+            risk_factors = []
+            if ent < 1.5:
+                risk_factors.append(0.0)
+            elif ent < 2.5:
+                risk_factors.append(0.5)
+            else:
+                risk_factors.append(1.0)
+            if modules_at_risk:
+                rb_ratio = n_roll / max(len(modules_at_risk), 1)
+                risk_factors.append(rb_ratio)
+            avg_risk = float(np.mean(risk_factors)) if risk_factors else 0.0
+            if avg_risk < 0.2:
+                risk_level = "low"
+            elif avg_risk < 0.5:
+                risk_level = "medium"
+            elif avg_risk < 0.8:
+                risk_level = "high"
+            else:
+                risk_level = "critical"
+
+            # 稳定性分：写回越多 + 回滚/暂停越少，分越高
+            total_modules = max(len(modules_at_risk), 1)
+            stability = float(
+                (n_commit * 1.0 + n_watch * 0.7
+                 - n_pause * 0.5 - n_roll * 1.0) / total_modules
+                + 1.0  # 平移到 [0, 2] 区间
+            ) / 2.0  # 归一到 [0, 1]
+            stability = max(0.0, min(1.0, stability))
+
+            # 理由
+            if not needs:
+                reason = "当前无模块需要脱耦，任何方案效果等价"
+            elif would_write_back:
+                reason = (
+                    f"预计保距误差 {distortion_est:.4f} ≤ 阈值 {cand_max_dist}，"
+                    f"全部模块会被写回"
+                )
+            else:
+                reason = (
+                    f"预计保距误差 {distortion_est:.4f} > 阈值 {cand_max_dist}，"
+                    f"按 {cand_rb_strategy} 策略："
+                    f"写回={n_commit} 观察={n_watch} 暂停={n_pause} 回滚={n_roll}"
+                )
+
+            candidate_results.append({
+                "name": name,
+                "config_overrides": {
+                    "max_isometric_distortion": cand_max_dist,
+                    "rollback_strategy": cand_rb_strategy,
+                    "rollback_pause_steps": cand_pause_steps,
+                    "watchlist_distortion_buffer": cand_buffer,
+                    "enable_per_module_strategy": cand_per_mod,
+                    "per_module_high_risk_threshold": cand_high_thr,
+                    "per_module_high_risk_strategy": cand_high_strat,
+                    "per_module_low_risk_strategy": cand_low_strat,
+                    **overrides,
+                },
+                "needs_decoupling": bool(needs),
+                "modules_at_risk": list(modules_at_risk),
+                "coupled_pairs": [list(p) for p in coupled_pairs],
+                "estimated_distortion": (
+                    float(distortion_est) if distortion_est is not None else None
+                ),
+                "distortion_threshold": cand_max_dist,
+                "distortion_pass": bool(dist_pass),
+                "would_write_back": bool(would_write_back),
+                "n_would_commit": int(n_commit),
+                "n_would_watch": int(n_watch),
+                "n_would_pause": int(n_pause),
+                "n_would_rollback": int(n_roll),
+                "per_module_outcome": per_module_outcome,
+                "overall_risk_level": risk_level,
+                "stability_score": round(stability, 4),
+                "recommendation_reason": reason,
+            })
+
+        # 5) 推荐：稳定性分最高，其次 commit 数最多
+        def sort_key(r):
+            return (
+                round(r["stability_score"], 4),
+                r["n_would_commit"],
+                -r["n_would_rollback"],
+                -r["n_would_pause"],
+            )
+
+        ranked = sorted(candidate_results, key=sort_key, reverse=True)
+        recommended = ranked[0] if ranked else None
+
+        rec_reason = ""
+        if recommended is not None:
+            if not recommended["needs_decoupling"]:
+                rec_reason = "无模块需要脱耦，任意方案均可；推荐保持配置默认即可。"
+            elif recommended["would_write_back"]:
+                rec_reason = (
+                    f"方案 {recommended['name']!r} 能全部写回（"
+                    f"误差 {recommended['estimated_distortion']:.4f} ≤ 阈值 "
+                    f"{recommended['distortion_threshold']}），稳定性分 "
+                    f"{recommended['stability_score']:.3f} 最高，综合最优。"
+                )
+            else:
+                rec_reason = (
+                    f"没有方案能完全写回（最小阈值下误差仍超标）；"
+                    f"推荐 {recommended['name']!r}："
+                    f"写回 {recommended['n_would_commit']}，"
+                    f"观察 {recommended['n_would_watch']}，"
+                    f"暂停 {recommended['n_would_pause']}，"
+                    f"回滚 {recommended['n_would_rollback']}，"
+                    f"稳定性分 {recommended['stability_score']:.3f}。"
+                )
+
+        return {
+            "base_step": int(self.state.current_step),
+            "base_metrics": base_metrics,
+            "base_config": {
+                "max_isometric_distortion": float(self.config.max_isometric_distortion),
+                "rollback_strategy": self.config.rollback_strategy,
+                "enable_per_module_strategy": self.config.enable_per_module_strategy,
+            },
+            "candidates": candidate_results,
+            "ranked_candidates": ranked,
+            "recommended": recommended,
+            "recommendation_reason": rec_reason,
+        }
+
+    @staticmethod
+    def _strategy_to_outcome_label(strategy: str) -> str:
+        """把 RollbackStrategy 映射为 per_module_outcome 的标签。"""
+        if strategy in (RollbackStrategy.PAUSE_STEPS,):
+            return "pause"
+        if strategy in (RollbackStrategy.WATCHLIST,):
+            return "watch"
+        if strategy in (RollbackStrategy.RECORD_ONLY,):
+            # RECORD_ONLY 不写回但也不暂停，按"观察"语义归类
+            return "watch"
+        # ROLLBACK（默认）
+        return "rollback"
+
     def get_diagnostic_report(self) -> Dict[str, Any]:
         """
         获取最近一次拓扑分析的诊断报告。
